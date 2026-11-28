@@ -8,9 +8,12 @@ import { assertKeys, boolean, identifier, object, string, vaultPath, within } fr
 import schemas from "./schemas.json";
 import { MAP_IMAGE_EXTENSIONS } from "../map/types";
 import { VAULT_AGENT_GUIDE } from "./agentGuide";
+import { campaignPathForName } from "../campaign/CampaignCreationService";
 
 export const AGENT_DIRECTORY = ".dnd-hub/agent";
 export const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
+// Only replace the exact, unedited guide generated before create_campaign existed.
+const LEGACY_AGENT_GUIDE_SHA256 = "e89730fbc8104356eb4688c7137319295adae52f079be4386b42d9ac09f8610b";
 
 export async function ensureAgentDirectories(plugin: DndCampaignHubPlugin): Promise<void> {
   const adapter = plugin.app.vault.adapter;
@@ -20,7 +23,17 @@ export async function ensureAgentDirectories(plugin: DndCampaignHubPlugin): Prom
     catch (error) { if (!(await adapter.exists(folder))) throw error; }
   }
   const guidePath = `${AGENT_DIRECTORY}/README.md`;
-  if (!(await adapter.exists(guidePath))) await adapter.write(guidePath, VAULT_AGENT_GUIDE);
+  if (!(await adapter.exists(guidePath))) {
+    await adapter.write(guidePath, VAULT_AGENT_GUIDE);
+  } else {
+    const before = await adapter.read(guidePath);
+    if (before === VAULT_AGENT_GUIDE) return;
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(before.replace(/\r\n/g, "\n")));
+    const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+    if (hash === LEGACY_AGENT_GUIDE_SHA256) {
+      await adapter.process(guidePath, current => current === before ? VAULT_AGENT_GUIDE : current);
+    }
+  }
 }
 
 function canonical(value: unknown): string {
@@ -73,6 +86,7 @@ export class AgentContentApi {
       limits: { operations: 100, requestBytes: MAX_REQUEST_BYTES },
       notes: ["Images must already exist in the vault.", "Preview IDs are provisional; use batch references.",
         "Creation is create-only; existing authored notes are only updated for supported relationships.",
+        "create_campaign must be the sole operation. Its campaignPath is optional and must match ttrpgs/<name> if supplied. Other batches require an existing campaignPath.",
         "Reusing a committed request ID replays its outcome. Use a new ID after correcting a failed request."] };
   }
 
@@ -82,14 +96,12 @@ export class AgentContentApi {
     return result;
   }
 
-  private parseRequest(input: unknown): AuthoringRequest {
+  private parseRequest(input: unknown): AuthoringRequest & { campaignPath: string } {
     if (new TextEncoder().encode(JSON.stringify(input)).byteLength > MAX_REQUEST_BYTES) throw new Error("Request exceeds 2 MiB");
     const fields = object(input, "request");
     assertKeys(fields, ["schemaVersion", "requestId", "campaignPath", "dryRun", "operations"], "request");
     if (fields.schemaVersion !== 1) throw new Error("Unsupported schemaVersion; use 1");
     const requestId = identifier(fields.requestId, "requestId");
-    const campaignPath = vaultPath(fields.campaignPath, "campaignPath");
-    if (campaignPath.split("/").some(part => part.startsWith("."))) throw new Error("campaignPath must be a visible campaign folder");
     if (!Array.isArray(fields.operations) || !fields.operations.length || fields.operations.length > 100) throw new Error("operations must contain 1 to 100 entries");
     const ids = new Set<string>();
     const operations = fields.operations.map(raw => {
@@ -102,6 +114,14 @@ export class AgentContentApi {
       if (!Object.prototype.hasOwnProperty.call(AUTHORING_PLANNERS, type)) throw new Error(`Unsupported operation: ${type}`);
       return { id, type, input: object(operation.input, "operation.input") } as AuthoringOperation;
     });
+    const campaignCreation = operations.find(operation => operation.type === "create_campaign");
+    if (campaignCreation && operations.length !== 1) throw new Error("create_campaign must be the sole operation in its batch");
+    const campaignPath = fields.campaignPath === undefined && campaignCreation
+      ? campaignPathForName(campaignCreation.input.name) : vaultPath(fields.campaignPath, "campaignPath");
+    if (campaignPath.split("/").some(part => part.startsWith("."))) throw new Error("campaignPath must be a visible campaign folder");
+    if (campaignCreation && campaignPath !== campaignPathForName(campaignCreation.input.name)) {
+      throw new Error("campaignPath must match ttrpgs/<name> for create_campaign");
+    }
     return { schemaVersion: 1, requestId, campaignPath, dryRun: boolean(fields.dryRun, "dryRun"), operations };
   }
 
@@ -124,12 +144,16 @@ export class AgentContentApi {
       }
       return receipt.response;
     }
-    if (!(this.plugin.app.vault.getAbstractFileByPath(request.campaignPath) instanceof TFolder)) throw new Error("campaignPath must identify an existing, indexed campaign folder");
-    const world = this.plugin.app.vault.getAbstractFileByPath(`${request.campaignPath}/World.md`);
-    if (!(world instanceof TFile)) throw new Error("Campaign must have an indexed World.md note");
-    const worldType = parseYamlFrontmatter((await this.plugin.app.vault.read(world)).replace(/^\uFEFF/, "")).frontmatter.type;
-    if (worldType !== "world" && worldType !== "campaign") throw new Error("Campaign World.md must have type world or campaign");
-    const transaction = new AuthoringTransaction(this.plugin, request.campaignPath, request.requestId, () => !this.stopped);
+    // Only campaign creation may target a missing root.
+    const campaignPath = request.campaignPath;
+    if (request.operations[0]!.type !== "create_campaign") {
+      if (!(this.plugin.app.vault.getAbstractFileByPath(campaignPath) instanceof TFolder)) throw new Error("campaignPath must identify an existing, indexed campaign folder");
+      const world = this.plugin.app.vault.getAbstractFileByPath(`${campaignPath}/World.md`);
+      if (!(world instanceof TFile)) throw new Error("Campaign must have an indexed World.md note");
+      const worldType = parseYamlFrontmatter((await this.plugin.app.vault.read(world)).replace(/^\uFEFF/, "")).frontmatter.type;
+      if (worldType !== "world" && worldType !== "campaign") throw new Error("Campaign World.md must have type world or campaign");
+    }
+    const transaction = new AuthoringTransaction(this.plugin, campaignPath, request.requestId, () => !this.stopped);
     const response: AuthoringResponse = { schemaVersion: 1, requestId: request.requestId, status: "preview", results: Object.create(null), files: [], warnings: transaction.warnings };
     try {
       for (const operation of request.operations) {

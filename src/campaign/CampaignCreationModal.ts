@@ -1,10 +1,8 @@
-import { App, Modal, Notice, Setting, TFolder } from "obsidian";
+import { App, Modal, Notice, Setting } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
-import { WORLD_TEMPLATE } from "../templates";
+import { createNativeCampaign } from "./CampaignCreationService";
 import { CalendarDateInputModal } from './CalendarDateInputModal';
-import { TEMPLATE_VERSIONS } from "../migration";
-import { updateYamlFrontmatter } from "../utils/YamlFrontmatter";
-import { CAMPAIGN_SYSTEM_DND_5E, CAMPAIGN_SYSTEM_OPTIONS, isHowToBeAHeroSystem } from "./CampaignSystems";
+import { CAMPAIGN_SYSTEM_DND_5E, CAMPAIGN_SYSTEM_OPTIONS } from "./CampaignSystems";
 
 export class CampaignCreationModal extends Modal {
   plugin: DndCampaignHubPlugin;
@@ -323,88 +321,24 @@ export class CampaignCreationModal extends Modal {
   }
 
   async createCampaignStructure() {
-    const campaignName = this.campaignName.trim();
-    const campaignPath = `ttrpgs/${campaignName}`;
-
-    new Notice(`Creating campaign "${campaignName}"...`);
-
+    new Notice(`Creating campaign "${this.campaignName.trim()}"...`);
     try {
-      const campaignFolders = [
-        campaignPath,
-        `${campaignPath}/NPCs`,
-        `${campaignPath}/PCs`,
-        `${campaignPath}/Adventures`,
-        `${campaignPath}/Factions`,
-        `${campaignPath}/Items`,
-        `${campaignPath}/Modules`,
-        `${campaignPath}/Plot`,
-        `${campaignPath}/fc-calendar`,
-      ];
-      if (isHowToBeAHeroSystem(this.system)) {
-        campaignFolders.push(`${campaignPath}/Evidences`);
-      }
-
-      for (const folder of campaignFolders) {
-        await this.plugin.ensureFolderExists(folder);
-      }
-
-      let worldContent = WORLD_TEMPLATE;
-
-      const worldTemplateVersion = TEMPLATE_VERSIONS.world || "1.3.0";
-
-      worldContent = updateYamlFrontmatter(worldContent, (fm) => ({
-        ...fm,
-        world: campaignName,
-        campaign: campaignName,
-        status: fm.status || "active",
-        role: this.role,
+      const result = await createNativeCampaign(this.plugin, {
+        name: this.campaignName,
         system: this.system,
-        type: "world",
-        template_version: worldTemplateVersion,
-        "fc-calendar": this.calendarName,
-        "fc-date": {
-          year: this.startYear,
-          month: this.startMonth,
-          day: this.startDay,
-        },
-      }));
-
-      worldContent = worldContent
-        .replace(/# The World of Your Campaign/g, `# The World of ${campaignName}`)
-        .replace(/{{CAMPAIGN_NAME}}/g, campaignName);
-
-      const worldFilePath = `${campaignPath}/World.md`;
-      await this.app.vault.create(worldFilePath, worldContent);
-
-      if (this.role === "GM") {
-        const houseRulesContent = `---
-type: rules
-campaign: ${campaignName}
----
-
-# House Rules
-
-## Character Creation
-- 
-
-## Combat Rules
-- 
-
-## Homebrew Content
-- 
-
-## Table Etiquette
-- 
-`;
-        await this.app.vault.create(`${campaignPath}/House Rules.md`, houseRulesContent);
-      }
-
-      // Auto-create a party for this campaign
-      await this.plugin.partyManager.getOrCreateCampaignParty(campaignName, campaignPath);
-
-      await this.app.workspace.openLinkText(worldFilePath, "", true);
-
-      new Notice(`✅ Campaign "${campaignName}" created successfully!`);
+        role: this.role,
+        ...(this.dmName.trim() ? { dmName: this.dmName.trim() } : {}),
+        ...(this.calendar && this.calendar !== "__CREATE_NEW__" ? {
+          calendarId: this.calendar,
+          startDate: {
+            year: Number(this.startYear || "1"),
+            month: Number(this.startMonth || "1"),
+            day: Number(this.startDay || "1"),
+          },
+        } : {}),
+      });
+      await this.app.workspace.openLinkText(result.notePath, "", true);
+      new Notice(`✅ Campaign "${this.campaignName.trim()}" created successfully!`);
     } catch (error) {
       new Notice(`❌ Error creating campaign: ${error instanceof Error ? error.message : String(error)}`);
       console.error("Campaign creation error:", error);

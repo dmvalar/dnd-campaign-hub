@@ -8,7 +8,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 
 const directory = ".dnd-hub/agent";
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/;
-const operationTypes = ["create_monster", "create_npc", "create_adventure", "create_scene", "create_encounter", "create_map", "create_session"];
+const operationTypes = ["create_campaign", "create_monster", "create_npc", "create_adventure", "create_scene", "create_encounter", "create_map", "create_session"];
 const objectSchema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 const stringSchema = { type: "string", minLength: 1 };
 const campaign = { campaignPath: { ...stringSchema, description: "Explicit campaign folder from list_campaigns" } };
@@ -20,9 +20,11 @@ export const agentTools = [
   { name: "dnd_hub_search", description: "Find campaign content and shared monsters by name/path, optionally filtering entity type. Returns at most 100 results.", inputSchema: objectSchema({ ...campaign, query: stringSchema, type: stringSchema }, ["campaignPath"]), annotations },
   { name: "dnd_hub_read_note", description: "Read a campaign or shared bestiary note before creating related content.", inputSchema: objectSchema({ ...campaign, path: stringSchema }, ["campaignPath", "path"]), annotations },
   { name: "dnd_hub_list_assets", description: "Find existing vault image paths to use for monster/NPC tokens and maps. Returns at most 100 results.", inputSchema: objectSchema({ query: stringSchema }), annotations },
-  { name: "dnd_hub_create_batch", description: "Validate/preview or create linked content through the plugin. Get each operation's schema with describe. Images must exist in the vault. Use {$ref:'earlierId.notePath'} for links. Use a fresh requestId per new batch and reuse it only to retry that identical request. Obsidian must be running with Agent content requests enabled.",
-    inputSchema: objectSchema({ ...campaign, requestId: { type: "string", pattern: idPattern.source }, dryRun: { type: "boolean", default: false },
-      operations: { type: "array", minItems: 1, maxItems: 100, items: objectSchema({ id: { type: "string", pattern: idPattern.source }, type: { enum: operationTypes }, input: { type: "object", additionalProperties: true } }, ["id", "type", "input"]) } }, ["campaignPath", "operations"]),
+  { name: "dnd_hub_create_batch", description: "Preview or create campaign content through the plugin. A create_campaign operation runs alone in its own batch and can omit campaignPath. Other batches require the path of an existing campaign. Get operation schemas with describe. Images must exist in the vault. Use {$ref:'earlierId.notePath'} for links. Use a fresh requestId per new batch and reuse it only to retry that identical request. Obsidian must be running with Agent content requests enabled.",
+    inputSchema: objectSchema({
+      campaignPath: { ...stringSchema, description: "Existing campaign folder from list_campaigns. For create_campaign, omit it or supply exactly ttrpgs/<trimmed name>." },
+      requestId: { type: "string", pattern: idPattern.source }, dryRun: { type: "boolean", default: false },
+      operations: { type: "array", minItems: 1, maxItems: 100, items: objectSchema({ id: { type: "string", pattern: idPattern.source }, type: { enum: operationTypes }, input: { type: "object", additionalProperties: true } }, ["id", "type", "input"]) } }, ["operations"]),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
 ];
 
@@ -82,7 +84,7 @@ export async function sendAgentMessage(vaultPath, message, { timeoutMs = 120_000
 export function createAgentMcpServer(vaultPath, options = {}) {
   const server = new Server({ name: "dnd-campaign-hub", version: "1.0.0" }, {
     capabilities: { tools: {} },
-    instructions: "Use list_campaigns and list_assets to find exact paths. Fetch only needed operation schemas using describe. Prefer one dry-run linked batch, inspect its warnings, then submit a fresh request ID for the real batch. Never write marker/map/party JSON directly.",
+    instructions: "Use list_campaigns and list_assets to find exact paths. Fetch only needed operation schemas using describe. Create a new campaign in its own batch, then use its returned campaignPath in follow-up batches. Preview the batch, inspect its warnings, then submit a fresh request ID for the real batch. Never write marker/map/party JSON directly.",
   });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: agentTools }));
   server.setRequestHandler(CallToolRequestSchema, async (call, extra) => {

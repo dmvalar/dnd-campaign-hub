@@ -596,6 +596,69 @@ export class PartyManager {
     return this.createParty(partyName, campaignPath);
   }
 
+  /** A new campaign owns only its newly created party, never existing roster state. */
+  prepareCampaignPartyCreate(party: Party): { commit(): Promise<void>; rollback(): Promise<void> } {
+    const owned = structuredClone(party);
+    const snapshot = JSON.stringify(owned);
+    const conflicts = (entry: Party) => entry.id === owned.id || entry.name.toLowerCase() === owned.name.toLowerCase()
+      || (!!owned.campaignPath && entry.campaignPath?.toLowerCase() === owned.campaignPath.toLowerCase());
+    let attempted = false;
+    let previousDefault = "";
+    let previousDiskDefault = "";
+    return {
+      commit: () => this.queuePersistence(async () => {
+        if (this.data.parties.some(conflicts)) throw new Error(`Campaign party already exists: ${owned.name}`);
+        const adapter = this.app.vault.adapter;
+        if (!(await adapter.exists(this.filePath))) throw new Error("Party storage is missing; reload the plugin before creating a campaign");
+        previousDefault = this.data.defaultPartyId;
+        await adapter.process(this.filePath, content => {
+          const stored = JSON.parse(content) as PartyManagerData;
+          if (!Array.isArray(stored.parties)) throw new Error("Party storage is invalid");
+          if (stored.parties.some(conflicts)) throw new Error(`Campaign party already exists on disk: ${owned.name}`);
+          previousDiskDefault = stored.defaultPartyId;
+          const first = stored.parties.length === 0;
+          stored.parties.push(owned);
+          if (first) stored.defaultPartyId = owned.id;
+          attempted = true;
+          return JSON.stringify(stored, null, 2);
+        });
+        // Ordinary roster actions can mutate memory while persistence is awaited.
+        if (this.data.parties.some(conflicts)) throw new Error(`Campaign party appeared during creation: ${owned.name}`);
+        const first = this.data.parties.length === 0;
+        this.data.parties.push(owned);
+        if (first && this.data.defaultPartyId === previousDefault) this.data.defaultPartyId = owned.id;
+        this.emit();
+      }),
+      rollback: () => this.queuePersistence(async () => {
+        if (!attempted) return;
+        const current = this.getParty(owned.id);
+        if (current && JSON.stringify(current) !== snapshot) throw new Error(`Campaign party changed after creation: ${owned.name}`);
+        const adapter = this.app.vault.adapter;
+        if (await adapter.exists(this.filePath)) {
+          await adapter.process(this.filePath, content => {
+            const stored = JSON.parse(content) as PartyManagerData;
+            if (!Array.isArray(stored.parties)) throw new Error("Party storage is invalid");
+            const entry = stored.parties.find(item => item.id === owned.id);
+            if (!entry) return content;
+            if (JSON.stringify(entry) !== snapshot) throw new Error(`Campaign party changed on disk: ${owned.name}`);
+            stored.parties = stored.parties.filter(item => item.id !== owned.id);
+            if (stored.defaultPartyId === owned.id) {
+              stored.defaultPartyId = stored.parties.some(item => item.id === previousDiskDefault)
+                ? previousDiskDefault : stored.parties[0]?.id ?? "";
+            }
+            return JSON.stringify(stored, null, 2);
+          });
+        }
+        if (current) this.data.parties = this.data.parties.filter(item => item.id !== owned.id);
+        if (this.data.defaultPartyId === owned.id) {
+          this.data.defaultPartyId = this.getParty(previousDefault) ? previousDefault : this.data.parties[0]?.id ?? "";
+        }
+        attempted = false;
+        this.emit();
+      }),
+    };
+  }
+
   /**
    * Register a PC into the appropriate campaign party.
    * Creates the party if it doesn't exist.
