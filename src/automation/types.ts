@@ -19,6 +19,8 @@ export interface AuthoringContext {
   exists(path: string): Promise<boolean>;
   listNotes(folder: string): string[];
   stageNote(path: string, content: string): Promise<void>;
+  /** Reserve directories during planning; exclusive roots must not already exist. */
+  stageFolder(path: string, exclusive?: boolean): Promise<void>;
   stageUpdate(path: string, transform: (content: string) => string): Promise<void>;
   stageEffect(effect: AuthoringEffect): void;
   warn(message: string): void;
@@ -32,7 +34,7 @@ export interface AuthoringResult {
 }
 
 export type AuthoringOperationType = "create_monster" | "create_npc" | "create_adventure"
-  | "create_scene" | "create_encounter" | "create_map" | "create_session";
+  | "create_scene" | "create_encounter" | "create_map" | "create_session" | "create_campaign";
 
 export interface AuthoringOperation {
   id: string;
@@ -43,7 +45,7 @@ export interface AuthoringOperation {
 export interface AuthoringRequest {
   schemaVersion: 1;
   requestId: string;
-  campaignPath: string;
+  campaignPath?: string;
   dryRun?: boolean;
   operations: AuthoringOperation[];
 }

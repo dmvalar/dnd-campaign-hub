@@ -6,12 +6,14 @@ import type { AuthoringContext, AuthoringEffect } from "./types";
 import { vaultPath, within } from "./validation";
 
 interface PlannedNote { path: string; before: string | null; after: string }
+interface CreatedFolder { path: string; entry: TFolder; ctime?: number }
 
 /** One serialized batch, with an overlay for references to preceding operations. */
 export class AuthoringTransaction {
   private notes = new Map<string, PlannedNote>();
   private effects: AuthoringEffect[] = [];
   private effectKeys = new Set<string>();
+  private folders = new Map<string, boolean>();
   readonly warnings: string[] = [];
 
   constructor(private plugin: DndCampaignHubPlugin, private campaignPath: string, private requestId: string, private canCommit = () => true) {}
@@ -32,6 +34,15 @@ export class AuthoringTransaction {
           ...fields, dnd_hub_authoring: { request_id: this.requestId, operation_id: operationId },
         }));
         this.notes.set(path, { path, before: null, after });
+      },
+      stageFolder: async (path, exclusive = false) => {
+        vaultPath(path);
+        if (!within(path, this.campaignPath) || path.split("/").some(part => part.startsWith("."))) {
+          throw new Error(`Folder destination is outside the visible campaign: ${path}`);
+        }
+        if (this.folders.has(path)) throw new Error(`Conflicting folder paths: ${path}`);
+        await this.checkFolderPath(path, exclusive);
+        this.folders.set(path, exclusive);
       },
       stageUpdate: async (path, transform) => {
         this.assertWritable(path);
@@ -90,22 +101,61 @@ export class AuthoringTransaction {
       .filter(path => within(path, folder));
   }
 
-  private async ensureFolder(path: string): Promise<void> {
+  /** Include adapter listings: indexed vault entries can lag behind filesystem changes. */
+  private async checkFolderPath(path: string, exclusive = false): Promise<void> {
+    const { vault } = this.plugin.app;
+    const parts = path.split("/");
+    for (let index = 0; index < parts.length; index++) {
+      const prefix = parts.slice(0, index + 1).join("/");
+      const parent = parts.slice(0, index).join("/");
+      const loaded = vault.getAllLoadedFiles?.() ?? vault.getFiles();
+      const candidates = loaded.map(entry => entry.path.split("/").slice(0, index + 1).join("/"));
+      if (!parent || await vault.adapter.exists(parent) || vault.getAbstractFileByPath(parent)) {
+        const listing = await vault.adapter.list(parent);
+        candidates.push(...listing.files, ...listing.folders);
+      }
+      if (candidates.some(candidate => candidate !== prefix && candidate.toLowerCase() === prefix.toLowerCase())) {
+        throw new Error(`Folder path conflicts with an existing name: ${prefix}`);
+      }
+      const entry = vault.getAbstractFileByPath(prefix);
+      const stat = await vault.adapter.stat(prefix);
+      if ((entry && !(entry instanceof TFolder)) || (stat && stat.type !== "folder")) {
+        throw new Error(`Folder path is occupied by a file: ${prefix}`);
+      }
+      if (exclusive && index === parts.length - 1 && (entry || stat)) {
+        throw new Error(`Campaign destination already exists: ${path}`);
+      }
+    }
+  }
+
+  private async ensureFolder(path: string, created: CreatedFolder[], exclusive = false): Promise<void> {
     if (!path) return;
     const { vault } = this.plugin.app;
+    if (this.folders.size) await this.checkFolderPath(path, exclusive);
     const entry = vault.getAbstractFileByPath(path);
-    if (entry instanceof TFolder) return;
+    if (entry instanceof TFolder) {
+      if (exclusive) throw new Error(`Campaign destination already exists: ${path}`);
+      return;
+    }
     if (entry) throw new Error(`Folder path is occupied by a file: ${path}`);
     // A newly created folder can precede the metadata index.
     if (await vault.adapter.exists(path)) {
+      if (exclusive) throw new Error(`Campaign destination already exists: ${path}`);
       const stat = await vault.adapter.stat(path);
       if (stat?.type === "folder") return;
       throw new Error(`Folder path is occupied: ${path}`);
     }
     const separator = path.lastIndexOf("/");
-    if (separator >= 0) await this.ensureFolder(path.slice(0, separator));
-    try { await vault.createFolder(path); }
+    if (separator >= 0) await this.ensureFolder(path.slice(0, separator), created);
+    try {
+      const owned = await vault.createFolder(path);
+      const record: CreatedFolder = { path, entry: owned };
+      created.push(record);
+      record.ctime = (await vault.adapter.stat(path))?.ctime;
+      if (exclusive) await this.checkFolderPath(path);
+    }
     catch (error) {
+      if (exclusive) throw error;
       if ((await vault.adapter.stat(path))?.type !== "folder") throw error;
     }
   }
@@ -114,12 +164,17 @@ export class AuthoringTransaction {
     const { vault } = this.plugin.app;
     const applied: PlannedNote[] = [];
     const attemptedEffects: AuthoringEffect[] = [];
+    const createdFolders: CreatedFolder[] = [];
     try {
+      for (const [path, exclusive] of this.folders) {
+        if (!this.canCommit()) throw new Error("Authoring stopped before all changes were saved");
+        await this.ensureFolder(path, createdFolders, exclusive);
+      }
       for (const note of this.notes.values()) {
         if (!this.canCommit()) throw new Error("Authoring stopped before all changes were saved");
         if (note.before === note.after) continue;
         if (note.before === null) {
-          await this.ensureFolder(note.path.slice(0, note.path.lastIndexOf("/")));
+          await this.ensureFolder(note.path.slice(0, note.path.lastIndexOf("/")), createdFolders);
           if (await vault.adapter.exists(note.path) || vault.getAbstractFileByPath(note.path)) throw new Error(`Destination appeared during planning: ${note.path}`);
           applied.push(note);
           await vault.create(note.path, note.after);
@@ -166,6 +221,20 @@ export class AuthoringTransaction {
             });
           }
         } catch (recoveryError) { recoveryErrors.push(`${note.path}: ${String(recoveryError)}`); }
+      }
+      for (const folder of createdFolders.reverse()) {
+        try {
+          const entry = vault.getAbstractFileByPath(folder.path);
+          const stat = await vault.adapter.stat(folder.path);
+          if (!stat) continue;
+          if (entry !== folder.entry || (folder.ctime !== undefined && stat.ctime !== folder.ctime)) {
+            throw new Error("Folder was replaced; concurrent changes were preserved");
+          }
+          const listing = await vault.adapter.list(folder.path);
+          if (listing.files.length || listing.folders.length) throw new Error("Folder is not empty; concurrent changes were preserved");
+          // Never recursively delete a folder: a new user file may appear after the check.
+          await vault.adapter.rmdir(folder.path, false);
+        } catch (recoveryError) { recoveryErrors.push(`${folder.path}: ${String(recoveryError)}`); }
       }
       const failure = new Error(error instanceof Error ? error.message : String(error));
       Object.assign(failure, { recoveryErrors });

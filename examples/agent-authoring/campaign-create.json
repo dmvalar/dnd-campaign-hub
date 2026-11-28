@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "requestId": "campaign-create-001",
+  "dryRun": false,
+  "operations": [
+    {
+      "id": "campaign",
+      "type": "create_campaign",
+      "input": { "name": "Lantern Coast" }
+    }
+  ]
+}

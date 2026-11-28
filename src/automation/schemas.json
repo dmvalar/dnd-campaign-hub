@@ -1,4 +1,30 @@
 {
+  "create_campaign": {
+    "description": "Create a fully initialized native campaign at ttrpgs/<name>, including World.md, native folders and its default party. Must be the sole batch operation. campaignPath may be omitted; if supplied it must equal ttrpgs/<trimmed name>.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Campaign name and folder name. Leading/trailing whitespace is trimmed. Path separators, traversal, hidden/reserved names and invalid filename characters are rejected." },
+        "system": { "enum": ["dnd-5e", "how-to-be-a-hero", "pathfinder-2e", "call-of-cthulhu", "savage-worlds", "fate-core", "osr", "other"], "default": "dnd-5e" },
+        "role": { "enum": ["GM", "player"], "default": "GM", "description": "GM campaigns include House Rules.md." },
+        "world": { "type": "string", "minLength": 1, "maxLength": 120, "description": "World name; defaults to the campaign name." },
+        "dmName": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Optional game facilitator name, stored as dm_name." },
+        "calendarId": { "type": "string", "minLength": 1, "maxLength": 200, "description": "ID of an existing Calendarium calendar. Omit for no calendar; this operation never creates calendars." },
+        "startDate": {
+          "type": "object",
+          "description": "Requires calendarId. Coordinates are validated against its months; omitted coordinates default to 1.",
+          "properties": {
+            "year": { "type": "integer", "default": 1 },
+            "month": { "type": "integer", "minimum": 1, "default": 1 },
+            "day": { "type": "integer", "minimum": 1, "default": 1 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    }
+  },
   "create_monster": {
     "description": "Create a complete monster statblock, bestiary note and image-backed reusable creature token. The image must already exist in the vault.",
     "inputSchema": {

@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "requestId": "campaign-schema-001",
+  "action": "describe",
+  "operation": "create_campaign"
+}

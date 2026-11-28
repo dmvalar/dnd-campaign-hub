@@ -52,6 +52,13 @@ describe("MCP bridge", () => {
       const tools=await client.listTools();
       expect(tools.tools.map(tool=>tool.name)).toContain("dnd_hub_create_batch");
       expect(tools.tools).toHaveLength(6);
+      expect(tools.tools.find(tool => tool.name === "dnd_hub_create_batch")?.inputSchema).toMatchObject({
+        required: ["operations"],
+        properties: { operations: { items: { properties: { type: { enum: expect.arrayContaining(["create_campaign"]) } } } } },
+      });
+      expect(tools.tools.find(tool => tool.name === "dnd_hub_describe")?.inputSchema).toMatchObject({
+        properties: { operation: { enum: expect.arrayContaining(["create_campaign"]) } },
+      });
       const campaigns=await client.callTool({name:"dnd_hub_list_campaigns",arguments:{}});
       expect(campaigns.isError).toBe(false);
       const batch=fullBatch(f.campaignPath,"via-mcp");
@@ -65,6 +72,35 @@ describe("MCP bridge", () => {
       const replay=await client.callTool({name:"dnd_hub_create_batch",arguments:args});
       expect(replay).toEqual(response);
       expect(f.create).toHaveBeenCalledTimes(7);
+
+      const campaignSchema = await client.callTool({ name: "dnd_hub_describe", arguments: { operation: "create_campaign" } });
+      expect(campaignSchema.isError).toBe(false);
+      expect(JSON.parse((campaignSchema.content as { text: string }[])[0]!.text)).toMatchObject({
+        data: { operations: { create_campaign: { inputSchema: { required: ["name"] } } } },
+      });
+      const campaignOperations = [{ id: "campaign", type: "create_campaign", input: { name: "Lantern Coast" } }];
+      const campaignPreview = await client.callTool({
+        name: "dnd_hub_create_batch",
+        arguments: { requestId: "campaign-preview-mcp", dryRun: true, operations: campaignOperations },
+      });
+      expect(campaignPreview.isError, JSON.stringify(campaignPreview)).toBe(false);
+      expect(JSON.parse((campaignPreview.content as { text: string }[])[0]!.text)).toMatchObject({
+        status: "preview", results: { campaign: { campaignPath: "ttrpgs/Lantern Coast" } },
+      });
+      expect(f.create).toHaveBeenCalledTimes(7);
+
+      const campaignCreation = await client.callTool({
+        name: "dnd_hub_create_batch",
+        arguments: { requestId: "campaign-create-mcp", operations: campaignOperations },
+      });
+      expect(campaignCreation.isError, JSON.stringify(campaignCreation)).toBe(false);
+      expect(JSON.parse((campaignCreation.content as { text: string }[])[0]!.text)).toMatchObject({
+        status: "completed",
+        results: { campaign: {
+          campaignPath: "ttrpgs/Lantern Coast", notePath: "ttrpgs/Lantern Coast/World.md",
+          worldPath: "ttrpgs/Lantern Coast/World.md", partyId: expect.any(String),
+        } },
+      });
     } finally {
       clearInterval(interval);
       await client.close();

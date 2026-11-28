@@ -15,12 +15,32 @@ export async function authoringFixture() {
   const revisions = new Map<string, number>();
   let revision = 1;
   const campaignPath = "ttrpgs/Keep";
+  vault.addFolder("ttrpgs");
   vault.addFolder(campaignPath);
   vault.addNote(`${campaignPath}/World.md`, "---\ntype: world\nworld: Forgotten Realms\ncampaign: Keep\nrole: GM\n---\n");
   const image = vault.addNote("Assets/goblin.png", "image bytes");
   Object.assign(image, { extension: "png", basename: "goblin" });
   const getFiles = () => [...vault.entries.values()].filter((entry): entry is TFile => entry instanceof TFile);
   const exists = (path: string) => vault.entries.has(path) || storage.has(path) || folders.has(path);
+  const list = async (folder: string) => {
+    const prefix = folder ? `${folder}/` : "";
+    const children = [...new Set([...vault.entries.keys(), ...storage.keys(), ...folders])]
+      .filter(path => path.startsWith(prefix) && !path.slice(prefix.length).includes("/"));
+    const isFolder = (path: string) => folders.has(path) || vault.entries.get(path) instanceof TFolder;
+    return { files: children.filter(path => !isFolder(path)), folders: children.filter(isFolder) };
+  };
+  const createFolder = vi.fn(async (path: string) => {
+    if (exists(path)) throw new Error(`Destination exists at ${path}`);
+    vault.addFolder(path);
+    return vault.entries.get(path) as TFolder;
+  });
+  const rmdir = vi.fn(async (path: string, recursive: boolean) => {
+    if (recursive) throw new Error("Recursive directory removal is unsupported in this fixture");
+    const contents = await list(path);
+    if (contents.files.length || contents.folders.length) throw new Error(`Folder is not empty: ${path}`);
+    if (vault.entries.get(path) instanceof TFolder) vault.entries.delete(path);
+    folders.delete(path);
+  });
   const read = async (path: string) => {
     const entry = vault.entries.get(path);
     if (entry instanceof TFile) return vault.read(entry);
@@ -38,16 +58,14 @@ export async function authoringFixture() {
     await write(path, content);
     return content;
   });
-  Object.assign(vault.app.vault, { configDir: ".custom-obsidian", getFiles, getMarkdownFiles: () => getFiles().filter(file => file.extension === "md") });
+  Object.assign(vault.app.vault, { configDir: ".custom-obsidian", createFolder, getFiles, getMarkdownFiles: () => getFiles().filter(file => file.extension === "md") });
   Object.assign(vault.app.vault.adapter, {
     exists: vi.fn(async (path: string) => exists(path)), read: vi.fn(read), write, process: adapterProcess,
     mkdir: vi.fn(async (path: string) => { folders.add(path); }),
     remove: vi.fn(async (path: string) => { storage.delete(path); revisions.set(path, ++revision); }),
     stat: vi.fn(async (path: string) => exists(path) ? { type: folders.has(path) || vault.entries.get(path) instanceof TFolder ? "folder" : "file", mtime: revisions.get(path) ?? 1, ctime: 1, size: Buffer.byteLength(storage.get(path) ?? "") } : null),
-    list: vi.fn(async (folder: string) => ({
-      files: [...storage.keys()].filter(path => path.startsWith(`${folder}/`) && !path.slice(folder.length + 1).includes("/")),
-      folders: [...folders].filter(path => path.startsWith(`${folder}/`) && !path.slice(folder.length + 1).includes("/")),
-    })),
+    list: vi.fn(list),
+    rmdir,
   });
   Object.assign(vault.app.metadataCache, { getFirstLinkpathDest: (path: string) => vault.entries.get(path) ?? vault.entries.get(`${path}.md`) ?? null });
   const markerLibrary = new MarkerLibrary(vault.app, "dnd-campaign-hub");
@@ -62,7 +80,7 @@ export async function authoringFixture() {
   plugin.combatTracker = new CombatTracker(vault.app, plugin);
   const api = new AgentContentApi(plugin);
   write.mockClear();
-  return { ...vault, storage, folders, revisions, writeStorage: write, adapterProcess, plugin, api, campaignPath, image };
+  return { ...vault, createFolder, storage, folders, revisions, writeStorage: write, adapterProcess, plugin, api, campaignPath, image };
 }
 
 export const monsterInput = {

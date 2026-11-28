@@ -1,9 +1,32 @@
 import { describe, expect, it, vi } from "vitest";
 import { AgentRequestProcessor } from "../../src/automation/AgentRequestProcessor";
-import { AGENT_DIRECTORY } from "../../src/automation/AgentContentApi";
+import { AGENT_DIRECTORY, ensureAgentDirectories } from "../../src/automation/AgentContentApi";
+import { VAULT_AGENT_GUIDE } from "../../src/automation/agentGuide";
+import { readFileSync } from "node:fs";
 import { authoringFixture, fullBatch } from "./fixture";
 
 describe("agent file requests", () => {
+  it("updates the original generated guide while preserving custom and concurrent edits", async () => {
+    const f = await authoringFixture();
+    const path = `${AGENT_DIRECTORY}/README.md`;
+    const legacy = readFileSync("tests/automation/fixtures/legacy-agent-guide.txt", "utf8");
+    f.storage.set(path, legacy);
+    await ensureAgentDirectories(f.plugin);
+    expect(f.storage.get(path)).toBe(VAULT_AGENT_GUIDE);
+    const custom = legacy + "\nMy campaign instructions\n";
+    f.storage.set(path, custom);
+    await ensureAgentDirectories(f.plugin);
+    expect(f.storage.get(path)).toBe(custom);
+    f.storage.set(path, legacy);
+    const process = f.adapterProcess.getMockImplementation()!;
+    f.adapterProcess.mockImplementation(async (target, update) => {
+      if (target === path) f.storage.set(path, custom);
+      return process(target, update);
+    });
+    await ensureAgentDirectories(f.plugin);
+    expect(f.storage.get(path)).toBe(custom);
+  });
+
   it("processes a file batch and writes a durable result, then skips the unchanged file", async () => {
     const f = await authoringFixture();
     const processor = new AgentRequestProcessor(f.plugin, f.api);

@@ -25,13 +25,32 @@ Find existing token/map images:
 Get exactly one operation's input schema before creating content:
 {"schemaVersion":1,"requestId":"monster-schema-001","action":"describe","operation":"create_monster"}
 
-Supported operations: create_monster, create_npc, create_adventure, create_scene,
-create_encounter, create_map, create_session. Monsters require a complete structured
-statblock and token.imagePath pointing to an existing vault image. NPCs optionally
-accept that same statblock schema and an image token. Artwork generation or copying
-images into the vault is a separate step. URLs and arbitrary local paths are rejected.
+Supported operations: create_campaign, create_monster, create_npc, create_adventure,
+create_scene, create_encounter, create_map, create_session. Monsters require a
+complete structured statblock and token.imagePath pointing to an existing vault
+image. NPCs optionally accept that same statblock schema and an image token. Artwork
+generation or copying images into the vault is a separate step. URLs and arbitrary
+local paths are rejected.
 
-Batch format:
+Create a campaign in its own batch. Its only required input is name. The plugin
+uses ttrpgs/<trimmed name> as the campaign folder. Omit campaignPath or supply that
+exact path. The world defaults to the name, system to dnd-5e and role to GM.
+See the schema for supported system IDs, role options, dmName and calendar fields.
+
+Get the campaign creation schema:
+{"schemaVersion":1,"requestId":"campaign-schema-001","action":"describe","operation":"create_campaign"}
+
+Preview campaign creation:
+{"schemaVersion":1,"requestId":"campaign-preview-001","dryRun":true,"operations":[{"id":"campaign","type":"create_campaign","input":{"name":"Lantern Coast"}}]}
+
+Create the campaign after reviewing the preview:
+{"schemaVersion":1,"requestId":"campaign-create-001","dryRun":false,"operations":[{"id":"campaign","type":"create_campaign","input":{"name":"Lantern Coast"}}]}
+
+A completed creation returns campaignPath, worldPath, notePath and partyId in
+results.campaign. Use the returned campaignPath in a separate batch for follow-up content.
+All other creation batches require an existing, indexed campaign folder.
+
+Batch format for existing campaigns:
 {"schemaVersion":1,"requestId":"my-batch-preview-001","campaignPath":"ttrpgs/My Campaign","dryRun":true,"operations":[{"id":"adventure","type":"create_adventure","input":{"name":"The Haunted Keep","problem":"A missing patrol"}},{"id":"scene","type":"create_scene","input":{"name":"The Gate","adventurePath":{"$ref":"adventure.notePath"},"sceneNumber":1}}]}
 
 Use explicit full vault-relative .md paths, not wikilink strings, for relationships.
