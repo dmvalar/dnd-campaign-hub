@@ -1,6 +1,6 @@
 # Agent content authoring
 
-The authoring API is available from v0.15.0-beta.4. Campaign creation requires a build whose `describe` response lists `create_campaign`.
+The authoring API is available from v0.15.0-beta.4. Campaign creation is available from v0.15.0-beta.5; its `describe` response lists `create_campaign`.
 
 Agents can create plugin-native campaigns, monsters, NPCs, adventures, scenes, encounters, maps, and sessions without opening creation forms. All transports call the same versioned API inside Obsidian. No AI subscription or model is built into the plugin; use your existing agents.
 

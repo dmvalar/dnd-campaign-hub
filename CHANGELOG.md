@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0-beta.5] - 2026-11-28
+
+Beta / unstable release from `dev`, adding native campaign creation to the agent authoring API. Manual Obsidian acceptance testing remains pending.
+
+### Added
+
+- `create_campaign` with a discoverable schema, native folders, World.md, role-specific house rules, optional world/calendar settings, and a default campaign party.
+- Standalone campaign creation batches that infer `campaignPath` from the campaign name; other operations continue to require an existing indexed campaign.
+- Campaign schema, preview and creation examples for file requests, CLI and MCP.
+
+### Changed
+
+- The campaign dialog and agent API now share the same initialization service and conditional recovery logic.
+- Upgrade the original generated agent guide while preserving customized copies and concurrent edits.
+- Expanded regression coverage to 444 tests, including campaign previews, validation, collisions, durable replay, partial writes and concurrent changes.
+
+### Fixed
+
+- Reject unsafe campaign names, occupied destinations and case conflicts without replacing existing content.
+- Clean up owned unchanged notes, empty folders and party records after failed campaign creation while preserving concurrent user changes.
+
 ## [0.15.0-beta.4] - 2026-11-19
 
 Beta / unstable release from `dev`, adding agent-driven content creation. Manual Obsidian acceptance testing remains pending.
