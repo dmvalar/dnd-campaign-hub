@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0-beta.6] - 2026-11-29
+
+Beta / unstable release from `dev`, improving battlemap and initiative integration. Manual Obsidian acceptance testing remains pending.
+
+### Added
+
+- Token context menus show the token's instance name and offer to open its linked creature, NPC or player note in a new Obsidian window (new tab on mobile).
+- Confirmation when the DM places or duplicates a combat token on a battle map, with exact tracker links and the assigned border color. Existing PCs link to their current tracker entry.
+- Explicit map rebind/unlink controls and persisted combatant-to-token instance links that survive combat saves and initiative reordering.
+
+### Fixed
+
+- Allocate reinforcement colors against existing combatants and incoming groups; preserve existing names, authored colors and numeric naming choices without recycling colors when the palette is exhausted.
+- Reserve imported numbered creatures' map colors and preserve legacy color identity after renaming.
+- Reuse prepared and linked map tokens without confusing same-name notes or duplicating reordered combatants.
+- Reject stale map confirmations, imports and encounter launches after map or combat changes; preserve fixed and dynamic trap initiative behavior.
+- Redraw projected token borders when only their colors change, and resolve auto-pan and vision against exact token instances.
+- Persist assigned reinforcement colors in encounter notes and update participant lists against the latest note contents.
+
+### Changed
+
+- Expanded regression coverage to 526 tests across 42 files, including 82 additional tests for colors, exact token links, context menus and asynchronous state changes.
+
 ## [0.15.0-beta.5] - 2026-11-28
 
 Beta / unstable release from `dev`, adding native campaign creation to the agent authoring API. Manual Obsidian acceptance testing remains pending.
