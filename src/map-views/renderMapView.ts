@@ -12726,7 +12726,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			viewport.addEventListener('contextmenu', (e: MouseEvent) => {
 				// Ignore right-clicks on UI panels
 				const target = e.target as Node;
-				if (toolbarWrapper.contains(target) || playerViewBtn.contains(target) || controls.contains(target)) {
+				if (e.defaultPrevented || (target as Element)?.closest?.('.dnd-map-room-popover') ||
+					toolbarWrapper.contains(target) || playerViewBtn.contains(target) || controls.contains(target)) {
 					return;
 				}
 				const mapPos = screenToMap(e.clientX, e.clientY);

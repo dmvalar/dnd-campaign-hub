@@ -15271,3 +15271,10 @@
 .dnd-campaign-search-result:hover {
   background: var(--background-modifier-hover);
 }
+.dnd-handout-monitor-choice {
+  display: block;
+  width: 100%;
+  margin-block: 0.5em;
+  white-space: normal;
+  text-align: left;
+}

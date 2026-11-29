@@ -50,10 +50,14 @@ export type HandoutContentType = 'image' | 'note' | 'pdf';
 
 /** State for a handout projection overlay. */
 export interface HandoutProjectionState {
-  /** Vault-relative file path. */
+  /** Vault-relative file path, or empty for a rendered image source. */
   filePath: string;
   /** What kind of content this is. */
   contentType: HandoutContentType;
+  /** Rendered image URL for an image with no vault file. */
+  imageSource?: string;
+  /** Display label for a rendered image. */
+  label?: string;
 }
 
 // ── Session state (runtime only, not persisted) ────────────────────────

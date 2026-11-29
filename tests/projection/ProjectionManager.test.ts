@@ -129,6 +129,34 @@ describe.each([false, true])('handout lifecycle (managed=%s)', managed => {
     expect(leaf.detach).not.toHaveBeenCalled();
   });
 
+  it('queues rendered and vault images on the selected screen and restores its map', async () => {
+    const { manager, leaves, project, handout, spm } = fixture(managed);
+    await project('A');
+    const otherScreen = { ...screen, label: 'Wall', top: 1080, availTop: 1080 };
+    const dataUri = 'data:image/png;base64,AA==';
+    const overlay = {
+      filePath: '', contentType: 'image', imageSource: 'https://example.test/portrait', label: 'Portrait',
+    };
+
+    await Promise.all([
+      manager.projectImageSource(dataUri, 'Inline portrait', screen),
+      handout('letter.png'),
+      manager.projectImageSource(overlay.imageSource, overlay.label, screen),
+      manager.projectImageSource(dataUri, dataUri, otherScreen),
+    ]);
+
+    expect(leaves).toHaveLength(2);
+    expect(leaves[0]!.value).toMatchObject({ type: HANDOUT_PROJECTION_VIEW_TYPE, state: overlay });
+    expect(leaves[1]!.value.state).toEqual({
+      filePath: '', contentType: 'image', imageSource: dataUri, label: 'Image',
+    });
+    if (managed) expect(spm.setHandoutStatus).toHaveBeenLastCalledWith(key, overlay);
+    await manager.stopHandout(key);
+    expect(leaves[0]!.value.state?.mapId).toBe('A');
+    expect(leaves[1]!.value.type).toBe(HANDOUT_PROJECTION_VIEW_TYPE);
+    expect(manager.hasActiveHandout(screenKey(otherScreen))).toBe(true);
+  });
+
   it.each(['combat', 'awards', 'pursuit'] as const)('forgets the old map when switching to %s', async type => {
     const { manager, leaves, project, handout } = fixture(managed);
     await project('A'); await handout();
@@ -197,6 +225,12 @@ describe.each([false, true])('handout lifecycle (managed=%s)', managed => {
     await manager.stopHandout(key);
     expect(leaves[0]!.value.state?.mapId).toBe('A');
   });
+});
+
+it('rejects an unsupported rendered source before opening a projection window', async () => {
+  const { manager, plugin } = fixture();
+  await expect(manager.projectImageSource('data:text/html,body', 'Image', screen)).rejects.toThrow('Unsupported image source');
+  expect(plugin.app.workspace.openPopoutLeaf).not.toHaveBeenCalled();
 });
 
 it('closes a repeated standalone handout instead of restoring its previous file', async () => {
