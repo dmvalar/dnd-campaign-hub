@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0-beta.7] - 2026-11-29
+
+Beta / unstable release from `dev`, fixing image projection from token-note popouts. Physical monitor and Obsidian desktop acceptance testing remains pending.
+
+### Fixed
+
+- Register image projection menus in existing and newly opened Obsidian windows, including token-note popouts, reading view, live preview, native image views and room-note popovers.
+- Resolve clicked images against exact vault resources and their source note instead of substring path matches, preserving the correct image when filenames repeat or contain encoded characters.
+- Handle image context menus before Live Preview creates a competing note menu, and remove window listeners on close and plugin unload.
+- Enumerate monitors from the window where projection was requested, preserving the user gesture required for screen access.
+
+### Added
+
+- **Project to monitor…** picker for any connected monitor, without requiring a running projection session or battlemap. Existing managed and direct monitor shortcuts remain available.
+- Projection of rendered HTTP(S), image data and blob sources through the existing per-monitor handout lifecycle, plus AVIF/APNG/ICO image file recognition.
+- Stop controls in the picker for standalone handouts; stopping an overlay restores its previous primary content.
+
+### Changed
+
+- Expanded regression coverage to 573 tests across 47 files, including 47 additional image-source, popout-menu, cleanup, monitor-picker and handout restoration tests.
+
 ## [0.15.0-beta.6] - 2026-11-29
 
 Beta / unstable release from `dev`, improving battlemap and initiative integration. Manual Obsidian acceptance testing remains pending.
