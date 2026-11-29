@@ -28,6 +28,7 @@ Manage D&D and TTRPG campaigns inside Obsidian with interactive battle maps, a c
 - **Session prep dashboard** — sidebar panel for pre-session planning with adventure and scene overview, readiness score, and actionable checklist.
 - **Session run dashboard** — live session panel with named timers, dice history, quick notes, and automatic DM Screen opening.
 - **Session projection** — persistent managed player screens with idle content (images, videos, solid colors), automatic transitions between idle, map, and combat states, and saveable projection profiles.
+- Right-click images in notes, live preview, image views, or popout windows and choose **Project to monitor…**. The picker includes unused monitors and works without starting a projection session first.
 
 ### Interactive battle maps
 

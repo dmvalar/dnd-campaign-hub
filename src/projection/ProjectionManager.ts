@@ -18,6 +18,7 @@ import type { ProjectionTarget, TabletopCalibration } from '../types';
 import type { CombatState } from '../combat/types';
 import { enumerateScreens, screenKey, type ScreenInfo } from '../utils/ScreenEnumeration';
 import { queryPhysicalMonitorSizes, matchScreenToPhysical } from '../utils/MonitorPhysicalSize';
+import { getImageSourceLabel, normalizeImageSource } from './imageSource';
 import type { HandoutContentType, HandoutProjectionState } from './types';
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -220,7 +221,19 @@ export class ProjectionManager {
   }
 
   projectHandout(filePath: string, contentType: HandoutContentType, screen: ScreenInfo): Promise<void> {
-    return this.runOnScreen(screenKey(screen), () => this.projectHandoutImpl(filePath, contentType, screen));
+    return this.runOnScreen(screenKey(screen), () => this.projectHandoutImpl({ filePath, contentType }, screen));
+  }
+
+  async projectImageSource(source: string, label: string, screen: ScreenInfo): Promise<void> {
+    const imageSource = normalizeImageSource(source);
+    if (!imageSource) throw new Error('Unsupported image source');
+    const handoutState: HandoutProjectionState = {
+      filePath: '',
+      contentType: 'image',
+      imageSource,
+      label: getImageSourceLabel(label),
+    };
+    return this.runOnScreen(screenKey(screen), () => this.projectHandoutImpl(handoutState, screen));
   }
 
   stopHandout(sKey: string): Promise<void> {
@@ -482,15 +495,12 @@ export class ProjectionManager {
    * On unmanaged screens, reuses an existing projection leaf when possible.
    */
   private async projectHandoutImpl(
-    filePath: string,
-    contentType: HandoutContentType,
+    handoutState: HandoutProjectionState,
     screen: ScreenInfo,
   ): Promise<void> {
     const sKey = screenKey(screen);
     const spm = this.plugin.sessionProjectionManager;
     const isManaged = !!(spm?.isActive() && spm.isManagedScreen(sKey));
-
-    const handoutState: HandoutProjectionState = { filePath, contentType };
 
     this.pruneDeadProjections();
     const existingProjection = this.activeProjections.get(sKey);
@@ -518,11 +528,9 @@ export class ProjectionManager {
       }
     }
     if (reusableLeaf) {
-      await this.crossfadeOnLeaf(leaf, HANDOUT_PROJECTION_VIEW_TYPE,
-        handoutState as unknown as Record<string, unknown>);
+      await this.crossfadeOnLeaf(leaf, HANDOUT_PROJECTION_VIEW_TYPE, { ...handoutState });
     } else {
-      await leaf.setViewState({ type: HANDOUT_PROJECTION_VIEW_TYPE, active: true,
-        state: handoutState as unknown as Record<string, unknown> });
+      await leaf.setViewState({ type: HANDOUT_PROJECTION_VIEW_TYPE, active: true, state: { ...handoutState } });
       setTimeout(() => {
         if (!this.destroyed && this.handoutLeaves.get(sKey) === leaf && this.isLeafAlive(leaf)) {
           void this.positionAndFullscreen(leaf, screen);
@@ -534,8 +542,8 @@ export class ProjectionManager {
     if (isManaged) spm!.setHandoutStatus(sKey, handoutState);
 
     this._notifyChange();
-    const fileName = filePath.split('/').pop() ?? filePath;
-    new Notice(`Projecting: ${fileName}`);
+    const label = handoutState.label ?? handoutState.filePath.split('/').pop();
+    new Notice(`Projecting: ${label}`);
   }
 
   /**
@@ -759,8 +767,8 @@ export class ProjectionManager {
   }
 
   /** Get all available screens. */
-  async getScreens(): Promise<ScreenInfo[]> {
-    return enumerateScreens();
+  async getScreens(sourceWindow?: Window): Promise<ScreenInfo[]> {
+    return enumerateScreens(sourceWindow);
   }
 
   // ── Housekeeping ────────────────────────────────────────────────

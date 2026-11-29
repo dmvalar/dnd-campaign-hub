@@ -47,11 +47,11 @@ export interface ScreenInfo {
  *          a single-element array built from `window.screen` when the Window
  *          Management API is unavailable.
  */
-export async function enumerateScreens(): Promise<ScreenInfo[]> {
+export async function enumerateScreens(sourceWindow: Window = window): Promise<ScreenInfo[]> {
   // Try the Window Management API first (Chromium 100+)
   try {
-    if ('getScreenDetails' in window && typeof (window as any).getScreenDetails === 'function') {
-      const details: any = await (window as any).getScreenDetails();
+    if ('getScreenDetails' in sourceWindow && typeof (sourceWindow as any).getScreenDetails === 'function') {
+      const details: any = await (sourceWindow as any).getScreenDetails();
       if (details?.screens?.length) {
         return (details.screens as any[]).map((s, i) => ({
           label: s.label || `Screen ${i + 1}`,
@@ -65,7 +65,7 @@ export async function enumerateScreens(): Promise<ScreenInfo[]> {
           availTop: s.availTop ?? s.top ?? 0,
           availWidth: s.availWidth ?? s.width ?? 1920,
           availHeight: s.availHeight ?? s.height ?? 1080,
-          devicePixelRatio: s.devicePixelRatio ?? window.devicePixelRatio ?? 1,
+          devicePixelRatio: s.devicePixelRatio ?? sourceWindow.devicePixelRatio ?? 1,
           _native: s,
         }));
       }
@@ -75,7 +75,7 @@ export async function enumerateScreens(): Promise<ScreenInfo[]> {
   }
 
   // Fallback: build a single ScreenInfo from the basic Screen API.
-  const s = window.screen;
+  const s = sourceWindow.screen;
   return [{
     label: 'Primary Screen',
     isPrimary: true,
@@ -88,7 +88,7 @@ export async function enumerateScreens(): Promise<ScreenInfo[]> {
     availTop: (s as any).availTop ?? 0,
     availWidth: s.availWidth,
     availHeight: s.availHeight,
-    devicePixelRatio: window.devicePixelRatio ?? 1,
+    devicePixelRatio: sourceWindow.devicePixelRatio ?? 1,
   }];
 }
 

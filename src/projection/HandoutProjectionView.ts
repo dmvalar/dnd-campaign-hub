@@ -8,14 +8,17 @@
  *  - Auto-stops if the source file is deleted while projected
  */
 
-import { EventRef, ItemView, MarkdownRenderer, WorkspaceLeaf, MarkdownView } from 'obsidian';
+import { EventRef, ItemView, MarkdownRenderer, WorkspaceLeaf, MarkdownView, type ViewStateResult } from 'obsidian';
 import type DndCampaignHubPlugin from '../main';
 import { HANDOUT_PROJECTION_VIEW_TYPE } from '../constants';
+import { getImageSourceLabel, normalizeImageSource } from './imageSource';
 import type { HandoutProjectionState } from './types';
 
 export class HandoutProjectionView extends ItemView {
   private plugin: DndCampaignHubPlugin;
   private filePath = '';
+  private imageSource?: string;
+  private label?: string;
   private contentType: HandoutProjectionState['contentType'] = 'image';
   private contentContainer!: HTMLElement;
   private noteScrollContainer: HTMLElement | null = null;
@@ -37,7 +40,7 @@ export class HandoutProjectionView extends ItemView {
   }
 
   getDisplayText(): string {
-    return 'Handout Projection';
+    return this.label ?? 'Handout Projection';
   }
 
   getIcon(): string {
@@ -51,7 +54,7 @@ export class HandoutProjectionView extends ItemView {
 
     this.contentContainer = container.createDiv({ cls: 'dnd-handout-content' });
     await this.bindSourceNoteEvents();
-    if (this.filePath) {
+    if (this.filePath || this.imageSource) {
       await this.renderContent();
     }
     this.hideObsidianChrome();
@@ -64,12 +67,19 @@ export class HandoutProjectionView extends ItemView {
     this.containerEl.empty();
   }
 
-  async setState(state: any, result: any): Promise<void> {
-    const previousFilePath = this.filePath;
-    if (state?.filePath) {
-      this.filePath = state.filePath;
-      this.contentType = state.contentType ?? 'image';
-      if (this.filePath !== previousFilePath) {
+  async setState(state: Partial<HandoutProjectionState> | undefined, result: ViewStateResult): Promise<void> {
+    const contentType = state?.contentType ?? 'image';
+    const imageSource = contentType === 'image' && typeof state?.imageSource === 'string'
+      ? normalizeImageSource(state.imageSource)
+      : undefined;
+    const filePath = !imageSource && typeof state?.filePath === 'string' ? state.filePath : '';
+    if (filePath || imageSource) {
+      const shouldRebind = this.filePath !== filePath || this.contentType !== contentType;
+      this.filePath = filePath;
+      this.contentType = contentType;
+      this.imageSource = imageSource;
+      this.label = imageSource && typeof state?.label === 'string' ? getImageSourceLabel(state.label) : undefined;
+      if (shouldRebind) {
         await this.bindSourceNoteEvents();
       }
       if (this.contentContainer) {
@@ -80,7 +90,8 @@ export class HandoutProjectionView extends ItemView {
   }
 
   getState(): Record<string, unknown> {
-    return { filePath: this.filePath, contentType: this.contentType };
+    const state = { filePath: this.filePath, contentType: this.contentType };
+    return this.imageSource ? { ...state, imageSource: this.imageSource, label: this.label } : state;
   }
 
   // ── Rendering ────────────────────────────────────────────────────
@@ -108,8 +119,13 @@ export class HandoutProjectionView extends ItemView {
 
   private renderImage(): void {
     const img = this.contentContainer.createEl('img', { cls: 'handout-image' });
-    img.src = this.app.vault.adapter.getResourcePath(this.filePath);
-    img.alt = '';
+    img.alt = this.label ?? '';
+    img.addEventListener('error', () => {
+      if (img.parentElement !== this.contentContainer) return;
+      img.remove();
+      this.contentContainer.createDiv({ cls: 'handout-fallback', text: 'Could not load image' });
+    });
+    img.src = this.imageSource ?? this.app.vault.adapter.getResourcePath(this.filePath);
   }
 
   private renderPdf(): void {
