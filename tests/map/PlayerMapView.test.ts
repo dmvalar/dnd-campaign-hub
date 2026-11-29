@@ -34,6 +34,21 @@ function config(marker: any) {
   return { markers: [marker], draggingMarkerId: marker.id, gridSize: 70 };
 }
 
+describe("projected token appearance", () => {
+  it.each(["standalone", "group member"])("redraws after a border-only change to a %s", kind => {
+    const view = makeView();
+    const marker = { id: "token", markerId: "pc", position: { x: 35, y: 35 }, borderColor: "#ff0000" };
+    const payload = { markers: kind === "standalone" ? [marker] : [{
+      id: "group", position: marker.position, tokenGroup: { members: [marker] },
+    }] };
+    view.updateMapData(payload);
+    marker.borderColor = "#3399ff";
+    view.updateMapData(payload);
+    view.updateMapData(payload);
+    expect(view.redrawAnnotations).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("player map drag rendering", () => {
   it("removes a simple player token from the base and tracks mutable updates", () => {
     const view = makeView();

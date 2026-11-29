@@ -90,6 +90,8 @@ Manage D&D and TTRPG campaigns inside Obsidian with interactive battle maps, a c
 - Status effects with name, duration in rounds, and GM notes.
 - Initiative rolling with automatic sorting and drag-reordering for matching initiative ties.
 - Add individual combatants or all creatures from another encounter into the active tracker as mid-combat reinforcements.
+- Reinforcements continue the colors already used by that creature, keeping existing names and token borders consistent.
+- Placing or duplicating a creature, NPC or player token on a battle map offers to add it to the active tracker and link that exact token. Right-click a token to see its name and open its linked note in a new window.
 - Auto-pan to the active combatant's token on the battle map (optional).
 - Vision selector for individual token perspective or combined party view.
 - Darkvision override per combatant (0–300 ft in 5 ft increments).

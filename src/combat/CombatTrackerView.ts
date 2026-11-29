@@ -4,8 +4,9 @@ import { COMBAT_TRACKER_VIEW_TYPE, COMBAT_PLAYER_VIEW_TYPE } from "../constants"
 import type { CombatTracker } from "./CombatTracker";
 import type { Combatant, CombatRunActorRef, CombatState, StatusEffect, SyncPreviewEntry } from "./types";
 import { enumerateScreens, screenKey, type ScreenInfo } from "../utils/ScreenEnumeration";
-import { updateYamlFrontmatter } from "../utils/YamlFrontmatter";
+import { updateAuthoringFrontmatter } from "../automation/frontmatter";
 import { startEncounterFromFile } from "../encounter/renderEncounterView";
+import { getCombatantBorderColor } from "./combatantColors";
 
 type CombatLauncherEntry =
   | { kind: "saved"; name: string; label: string; detail: string; scoreText: string }
@@ -830,7 +831,7 @@ export class CombatTrackerView extends ItemView {
     // Place on Map — only shown when a map is active
     const mc = this.plugin.mapController;
     if (mc.isMapActive()) {
-      const alreadyOnMap = mc.isCombatantOnMap(c.name, c.tokenId, c.display);
+      const alreadyOnMap = mc.isCombatantOnMap(c.name, c.tokenId, c.display, c);
       menu.addItem((item) =>
         item
           .setTitle(alreadyOnMap ? "📍 Already on Map" : "📍 Place on Map")
@@ -844,6 +845,10 @@ export class CombatTrackerView extends ItemView {
               notePath: c.notePath,
               player: c.player,
               friendly: c.friendly,
+              combatantId: c.id,
+              mapId: c.mapId,
+              mapInstanceId: c.mapInstanceId,
+              borderColor: getCombatantBorderColor(c),
             });
             if (result.success) {
               new Notice(`📍 Placed "${c.display}" on the map`);
@@ -1338,18 +1343,13 @@ async function appendCreaturesToActiveEncounter(
   if (!(file instanceof TFile)) return false;
 
   try {
-    const content = await app.vault.read(file);
-    const nextContent = updateYamlFrontmatter(content, (frontmatter) => {
+    await app.vault.process(file, (content: string) => updateAuthoringFrontmatter(content, (frontmatter) => {
       const existing = Array.isArray(frontmatter.creatures) ? frontmatter.creatures : [];
       return {
         ...frontmatter,
         creatures: [...existing, ...creatures],
       };
-    });
-
-    if (nextContent !== content) {
-      await app.vault.modify(file, nextContent);
-    }
+    }));
     return true;
   } catch (error) {
     console.error("[CombatTracker] Failed to append creatures to encounter:", error);
@@ -1370,18 +1370,13 @@ async function appendPartyMembersToActiveEncounter(
   if (!(file instanceof TFile)) return false;
 
   try {
-    const content = await app.vault.read(file);
-    const nextContent = updateYamlFrontmatter(content, (frontmatter) => {
+    await app.vault.process(file, (content: string) => updateAuthoringFrontmatter(content, (frontmatter) => {
       const existing = Array.isArray(frontmatter.party_members) ? frontmatter.party_members : [];
       return {
         ...frontmatter,
         party_members: [...existing, ...members],
       };
-    });
-
-    if (nextContent !== content) {
-      await app.vault.modify(file, nextContent);
-    }
+    }));
     return true;
   } catch (error) {
     console.error("[CombatTracker] Failed to append party members to encounter:", error);
@@ -1400,6 +1395,7 @@ class AddCreatureModal extends Modal {
   private vaultFriendly = false;
   private vaultHidden = false;
   private saveToEncounter = true;
+  private useColorNames = true;
 
   /* Manual creature state */
   private creatureName = "";
@@ -1408,13 +1404,6 @@ class AddCreatureModal extends Modal {
   private modifier = "0";
   private count = "1";
   private friendly = false;
-
-  private static readonly COLORS = [
-    "Red", "Blue", "Green", "Yellow", "Purple", "Orange",
-    "Pink", "Brown", "Black", "White", "Gray", "Cyan",
-    "Magenta", "Lime", "Teal", "Indigo", "Violet", "Gold",
-    "Silver", "Bronze",
-  ];
 
   constructor(app: any, plugin: DndCampaignHubPlugin, tracker: CombatTracker) {
     super(app);
@@ -1428,6 +1417,12 @@ class AddCreatureModal extends Modal {
     contentEl.createEl("h3", { text: "➕ Add Creature" });
 
     const state = this.tracker.getState();
+    this.useColorNames = state?.useColorNames ?? true;
+    if (state?.combatants.some(combatant => !!getCombatantBorderColor(combatant))) this.useColorNames = true;
+    new Setting(contentEl)
+      .setName("Use Color Names")
+      .setDesc("Give duplicate creatures unused colors, continuing the colors already in the tracker.")
+      .addToggle(toggle => toggle.setValue(this.useColorNames).onChange(value => { this.useColorNames = value; }));
     if (state?.encounterPath) {
       new Setting(contentEl)
         .setName("Save to Encounter")
@@ -1607,14 +1602,12 @@ class AddCreatureModal extends Modal {
       }
     }
 
+    const colors: string[] = [];
     for (let i = 0; i < count; i++) {
-      let display = creature.name;
-      if (count > 1) display = `${display} (${AddCreatureModal.COLORS[i % AddCreatureModal.COLORS.length]})`;
-
-      this.tracker.addCombatant({
-        id: `add-${Date.now()}-${i}`,
+      const added = this.tracker.addCombatant({
+        id: `add-${crypto.randomUUID()}`,
         name: creature.name,
-        display,
+        display: creature.name,
         initiative: this.rollInit(modifier),
         modifier,
         currentHP: creature.hp,
@@ -1629,13 +1622,15 @@ class AddCreatureModal extends Modal {
         tokenId,
         statuses: [],
         cr: creature.cr,
-      });
+      }, { useColorNames: this.useColorNames, forceLabel: count > 1 });
+      if (added?.colorName) colors.push(added.colorName);
     }
 
     if (this.saveToEncounter) {
       await appendCreaturesToActiveEncounter(this.app, this.tracker, [{
         name: creature.name,
         count,
+        ...(colors.length === count ? { colors } : {}),
         hp: creature.hp,
         ac: creature.ac,
         ...(creature.cr ? { cr: creature.cr } : {}),
@@ -1660,14 +1655,12 @@ class AddCreatureModal extends Modal {
     const mod = parseInt(this.modifier, 10) || 0;
     const count = Math.max(1, parseInt(this.count, 10) || 1);
 
+    const colors: string[] = [];
     for (let i = 0; i < count; i++) {
-      let display = this.creatureName.trim();
-      if (count > 1) display = `${display} (${AddCreatureModal.COLORS[i % AddCreatureModal.COLORS.length]})`;
-
-      this.tracker.addCombatant({
-        id: `add-${Date.now()}-${i}`,
+      const added = this.tracker.addCombatant({
+        id: `add-${crypto.randomUUID()}`,
         name: this.creatureName.trim(),
-        display,
+        display: this.creatureName.trim(),
         initiative: this.rollInit(mod),
         modifier: mod,
         currentHP: hp,
@@ -1679,13 +1672,15 @@ class AddCreatureModal extends Modal {
         friendly: this.friendly,
         hidden: false,
         statuses: [],
-      });
+      }, { useColorNames: this.useColorNames, forceLabel: count > 1 });
+      if (added?.colorName) colors.push(added.colorName);
     }
 
     if (this.saveToEncounter) {
       await appendCreaturesToActiveEncounter(this.app, this.tracker, [{
         name: this.creatureName.trim(),
         count,
+        ...(colors.length === count ? { colors } : {}),
         hp,
         ac,
         ...(this.friendly ? { is_friendly: true } : {}),

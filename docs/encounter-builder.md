@@ -86,6 +86,18 @@ The widget shows the encounter name with a difficulty badge, a stats row (party 
 - **Resume Combat** — appears when a saved combat state exists.
 - **Edit** — opens the encounter builder modal.
 
+When adding reinforcements, colors are allocated against all creatures already in the tracker and the entire incoming group. For example, adding a Goblin when Goblin (Red) and Goblin (Green) are present gives the new one Goblin (Blue). Existing labels are preserved. The tracker’s **Add Creature** dialog also offers **Use Color Names**; numbered naming remains available for encounters that use it. Additional colors stay unique after the named palette is exhausted.
+
+### Add participants from a battle map
+
+With an encounter loaded in the tracker, place or duplicate a creature, NPC or player token. A confirmation asks whether to add it to that encounter. Accepting assigns the token’s border color and links its instance to the tracker participant. An existing player character is linked rather than added twice. Declining leaves the token on the map without changing initiative.
+
+The first accepted token can link an unlinked battle map to the active encounter. A map linked to another encounter does not add tokens to the wrong tracker. Use **Link Encounter → Active** to explicitly move the active combat to another battle map; use **Unlink Encounter** to release the link. Loading a map, undoing map edits and importing tracker tokens do not open placement confirmations.
+
+**Import Encounter Tokens** and the tracker’s **Place on Map** action reuse exact instance links, including after initiative reordering. Use **Save Combat** and **Resume Combat** to retain colors and links between sessions. Token additions join the running tracker; saving the encounter note remains a separate action where offered.
+
+Right-click a token to see its instance name at the top of the menu. **Open Note in New Window** opens its linked monster, NPC or player note in a separate Obsidian window on desktop; mobile opens a new tab. If the note cannot be resolved uniquely, the action is unavailable rather than opening an unrelated same-name note.
+
 ## Edit or delete an encounter
 
 - Run **Edit Encounter** from the Command Palette while viewing an encounter note. The modal pre-fills all fields including creatures, party selections, and difficulty data.

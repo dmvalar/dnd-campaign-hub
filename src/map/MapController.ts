@@ -13,9 +13,12 @@
  */
 
 import type DndCampaignHubPlugin from "../main";
-import type { MarkerDefinition, MarkerReference, CreatureSize, Layer } from "../marker/MarkerTypes";
+import type { MarkerDefinition, MarkerReference, CreatureSize, MarkerType } from "../marker/MarkerTypes";
 import { CREATURE_SIZE_SQUARES } from "../marker/MarkerTypes";
 import { Notice, TFile } from "obsidian";
+import { allocateCombatantIdentity, getCombatantBorderColor } from "../combat/combatantColors";
+import type { Combatant, CombatState } from "../combat/types";
+import { MapInitiativeBridge } from "./MapInitiativeBridge";
 
 /* ── Types exposed to consumers ── */
 
@@ -28,9 +31,20 @@ export interface PlaceTokenResult {
 	reason?: string;
 }
 
+interface ImportTokensResult {
+	added: number;
+	linked: number;
+	unchanged: number;
+	failed: number;
+	reason?: string;
+}
+
+type PlacePosition = (sizeSquares: number) => MarkerReference["position"];
+type TokenSource = Pick<Combatant, "name" | "tokenId" | "notePath"> & { player?: boolean; friendly?: boolean };
+type MapMarker = MarkerReference & { tokenGroup?: { members?: MarkerReference[] } };
+
 /**
- * Internal handle registered by renderMapView.
- * Not exported — only MapController touches this.
+ * Live map registered by renderMapView.
  */
 export interface MapHandle {
 	mapId: string;
@@ -52,9 +66,19 @@ export class MapController {
 	private plugin: DndCampaignHubPlugin;
 	/** Currently registered map handle (only one map active at a time). */
 	private handle: MapHandle | null = null;
+	private initiativeBridge: MapInitiativeBridge;
 
 	constructor(plugin: DndCampaignHubPlugin) {
 		this.plugin = plugin;
+		this.initiativeBridge = new MapInitiativeBridge(plugin, () => this.handle);
+	}
+
+	/** DM placement only. Tracker imports, loading and undo must not call this. */
+	notifyTokenPlaced(instanceId: string): void {
+		void this.initiativeBridge.tokenPlaced(instanceId).catch(error => {
+			console.error('[MapInitiative] Token confirmation failed', error);
+			new Notice('Token remains on the map; initiative confirmation could not be completed.');
+		});
 	}
 
 	/* ═══════════════════════ Registration ═══════════════════════ */
@@ -82,6 +106,13 @@ export class MapController {
 		return this.handle?.mapId ?? null;
 	}
 
+	/** Capture this renderer so asynchronous work cannot act on a replacement. */
+	captureActiveRenderer(config: MapHandle["config"], el: HTMLElement): (() => boolean) | undefined {
+		const handle = this.handle;
+		if (!handle || handle.config !== config || handle.el !== el || !this.isCurrentMap(handle)) return undefined;
+		return () => this.isCurrentMap(handle);
+	}
+
 	/** Grid size in pixels of the active map, or null. */
 	getGridSize(): number | null {
 		return this.handle?.config?.gridSize ?? null;
@@ -107,24 +138,28 @@ export class MapController {
 		const markers: MarkerReference[] = this.handle?.config?.markers ?? [];
 		return markers.some((m) => {
 			if (m.markerId !== markerId) return false;
-			if (borderColor && (m as any).borderColor !== borderColor) return false;
+			if (borderColor && m.borderColor !== borderColor) return false;
 			return true;
 		});
 	}
 
 	/**
 	 * Check whether a combatant already has a matching token placed.
-	 * Considers both marker definition name and per-instance border color
-	 * so that "Imp (Blue)" and "Imp (Red)" are treated as distinct.
+	 * Tracker rows use exact links. The legacy query uses definition and color.
 	 */
-	isCombatantOnMap(name: string, tokenId?: string, display?: string): boolean {
+	isCombatantOnMap(name: string, tokenId?: string, display?: string, link?: { id: string; mapId?: string; mapInstanceId?: string }): boolean {
 		if (!this.handle) return false;
+		if (link) {
+			const state = this.plugin.combatTracker.getState();
+			return !!state && !this.combatMapConflict(this.handle, state)
+				&& this.exactLinks(this.handle, state).has(link.id);
+		}
 		const markers: MarkerReference[] = this.handle.config.markers ?? [];
 		const library = this.plugin.markerLibrary;
-		const expectedColor = this.extractBorderColor(display);
+		const expectedColor = getCombatantBorderColor(display ?? "");
 
 		for (const m of markers) {
-			const instanceColor = ((m as any).borderColor || "").toLowerCase();
+			const instanceColor = (m.borderColor || "").toLowerCase();
 
 			// Direct tokenId match — still check color to distinguish duplicates
 			if (tokenId && m.markerId === tokenId) {
@@ -145,38 +180,7 @@ export class MapController {
 
 	/* ═══════════════════════ Mutations ═══════════════════════ */
 
-	/** Map of common color names to hex values for border color extraction. */
-	private static readonly COLOR_NAME_TO_HEX: Record<string, string> = {
-		red: "#ff0000", blue: "#3399ff", green: "#00cc44", yellow: "#ffcc00",
-		purple: "#9933ff", orange: "#ff6600", pink: "#ff66cc", cyan: "#00cccc",
-		magenta: "#ff00ff", lime: "#88ff00", teal: "#009999", gold: "#ffd700",
-		brown: "#8B4513", black: "#333333", white: "#ffffff", gray: "#808080",
-		grey: "#808080", indigo: "#4b0082", violet: "#ee82ee", silver: "#c0c0c0",
-		bronze: "#cd7f32", crimson: "#dc143c", coral: "#ff7f50", maroon: "#800000",
-	};
-
-	/**
-	 * Extract a border color hex from a display name like "Goblin (Blue)".
-	 * Returns undefined if no color suffix is found.
-	 */
-	private extractBorderColor(display?: string): string | undefined {
-		if (!display) return undefined;
-		const match = display.match(/\((\w+)\)\s*$/);
-		if (!match) return undefined;
-		return MapController.COLOR_NAME_TO_HEX[match[1]!.toLowerCase()];
-	}
-
-	/**
-	 * Place a token on the active map.
-	 *
-	 * Resolves the marker definition from:
-	 *   1. Explicit tokenId
-	 *   2. Creature note frontmatter (token_id)
-	 *   3. Name-based lookup in marker library
-	 *   4. Auto-creates a new marker definition if none found
-	 *
-	 * Snaps to grid and avoids placing on top of existing tokens.
-	 */
+	/** Place or adopt a token for the requested tracker row. */
 	async placeToken(opts: {
 		name: string;
 		display?: string;
@@ -184,100 +188,296 @@ export class MapController {
 		notePath?: string;
 		player?: boolean;
 		friendly?: boolean;
+		combatantId?: string;
+		mapId?: string;
+		mapInstanceId?: string;
+		borderColor?: string;
 	}): Promise<PlaceTokenResult> {
-		if (!this.handle) {
-			return { success: false, reason: "No active map" };
+		const handle = this.handle;
+		if (!handle) return { success: false, reason: "No active map" };
+
+		const tracker = this.plugin.combatTracker;
+		const initialState = tracker.getState();
+		const combatantId = opts.combatantId;
+		const source = combatantId ? initialState?.combatants.find(combatant => combatant.id === combatantId) : opts;
+		if (!source) return { success: false, reason: "This participant is no longer in the tracker" };
+		const conflict = combatantId && initialState && this.combatMapConflict(handle, initialState);
+		if (conflict) return { success: false, reason: conflict };
+		if (combatantId && initialState && this.exactLinks(handle, initialState).has(combatantId)) {
+			return { success: false, reason: "This participant is already on the map" };
+		}
+		const linkedEncounter = handle.config.linkedEncounter;
+		const identity = tracker.getCombatIdentity();
+
+		const markerDef = await this.resolveMarkerDefinition(source, new Map());
+		if (!this.isCurrentMap(handle)) return { success: false, reason: "The active map changed during placement" };
+		const state = tracker.getState();
+		const combatant = combatantId ? state?.combatants.find(row => row.id === combatantId) : undefined;
+		if (combatantId && (!state || !combatant || tracker.getCombatIdentity() !== identity
+			|| linkedEncounter !== handle.config.linkedEncounter || state.mapId !== initialState?.mapId
+			|| this.combatMapConflict(handle, state))) {
+			return { success: false, reason: "The active map or encounter changed during placement" };
 		}
 
-		const { config, redrawAnnotations, saveToHistory, syncPlayerView, save } = this.handle;
-		const library = this.plugin.markerLibrary;
+		const borderColor = combatant ? getCombatantBorderColor(combatant)
+			: opts.borderColor ?? getCombatantBorderColor(opts.display ?? "");
+		const links = state && combatant ? this.exactLinks(handle, state) : new Map<string, MarkerReference>();
+		if (combatant && links.has(combatant.id)) return { success: false, reason: "This participant is already on the map" };
+		if (!combatant && this.hasMarkerOnMap(markerDef.id, borderColor)) {
+			return { success: false, reason: `"${opts.display ?? opts.name}" is already on the map` };
+		}
+		const prepared = state && combatant ? this.findPreparedToken(handle, markerDef.id, borderColor, this.claimedMarkerIds(handle, state, links)) : undefined;
+		const { config } = handle;
+		const marker = prepared ?? this.createMarker(markerDef, source, this.findOpenPosition(config,
+			config.gridSizeW || config.gridSize || 70, config.gridSizeH || config.gridSize || 70,
+			CREATURE_SIZE_SQUARES[markerDef.creatureSize ?? "medium"]));
+		handle.saveToHistory();
+		if (state && combatant) {
+			if (!this.linkToken(handle, state, combatant, marker, borderColor)) {
+				return { success: false, reason: "The participant could not be linked to this map token" };
+			}
+			this.persistCombatLinks(handle, state);
+		} else {
+			marker.borderColor = borderColor;
+		}
+		if (!prepared) (config.markers ??= []).push(marker);
+		this.commitMap(handle);
+		return { success: true, instanceId: marker.id };
+	}
 
-		// ── Resolve MarkerDefinition ──
-		let markerDef: MarkerDefinition | undefined;
+	/** Import into a specific renderer, using its normal grid placement. */
+	async importEncounterTokens(el: HTMLElement, createPositioner: () => PlacePosition): Promise<ImportTokensResult> {
+		const result: ImportTokensResult = { added: 0, linked: 0, unchanged: 0, failed: 0 };
+		const handle = this.handle;
+		if (!handle || handle.el !== el || !this.isCurrentMap(handle)) {
+			return { ...result, reason: "Open the active battle map before importing encounter tokens." };
+		}
+		const tracker = this.plugin.combatTracker;
+		const initialState = tracker.getState();
+		if (!initialState?.combatants.length) return { ...result, reason: "Run an encounter before importing tokens." };
+		const conflict = this.combatMapConflict(handle, initialState);
+		if (conflict) return { ...result, reason: conflict };
+		const identity = tracker.getCombatIdentity();
+		const linkedEncounter = handle.config.linkedEncounter;
+		const isCurrent = (state: CombatState | null): state is CombatState => this.isCurrentMap(handle)
+			&& tracker.getCombatIdentity() === identity && !!state && state.mapId === initialState.mapId
+			&& linkedEncounter === handle.config.linkedEncounter;
+		const staleResult = { ...result, reason: "The active map or encounter changed during import." };
 
-		// 1. Direct tokenId
-		if (opts.tokenId) {
-			markerDef = library.getMarker(opts.tokenId);
+		// Resolve library writes before modifying the map or linking tracker rows.
+		const linksBeforeLoad = this.exactLinks(handle, initialState);
+		const definitions = new Map<string, MarkerDefinition>();
+		const generated = new Map<string, Promise<MarkerDefinition>>();
+		for (const combatant of initialState.combatants) {
+			if (linksBeforeLoad.has(combatant.id)) continue;
+			try {
+				definitions.set(combatant.id, await this.resolveMarkerDefinition(combatant, generated));
+			} catch (error) {
+				console.error("[MapController] Could not prepare encounter token", combatant.display, error);
+			}
+			if (!isCurrent(tracker.getState())) return staleResult;
 		}
 
-		// 2. Creature note frontmatter
-		if (!markerDef && opts.notePath) {
-			const file = this.plugin.app.vault.getAbstractFileByPath(opts.notePath);
-			if (file instanceof TFile) {
-				const cache = this.plugin.app.metadataCache.getFileCache(file);
-				const noteTokenId = cache?.frontmatter?.token_id;
-				if (noteTokenId) {
-					markerDef = library.getMarker(noteTokenId);
-				}
+		const state = tracker.getState();
+		if (!isCurrent(state)) return staleResult;
+		const links = this.exactLinks(handle, state);
+		const claimed = this.claimedMarkerIds(handle, state, links);
+		const pendingIds = new Set(initialState.combatants.map(combatant => combatant.id));
+		const combatants = state.combatants.filter(combatant => pendingIds.has(combatant.id));
+		const position = createPositioner();
+		let savedHistory = false;
+		for (const combatant of combatants) {
+			const exact = links.get(combatant.id);
+			let border = getCombatantBorderColor(combatant);
+			if (!border && !combatant.player && !combatant.trap
+				&& state.combatants.some(other => other.id !== combatant.id && this.normalized(other.name) === this.normalized(combatant.name))) {
+				const siblings = tracker.getState()!.combatants.filter(other => other.id !== combatant.id);
+				border = allocateCombatantIdentity(combatant.name, siblings, true, true).borderColor;
+			}
+			if (exact && combatant.mapId === handle.mapId && combatant.mapInstanceId === exact.id
+				&& exact.combatantId === combatant.id && exact.combatEncounterPath === state.encounterPath
+				&& (!border || border === exact.borderColor)) {
+				result.unchanged++;
+				continue;
+			}
+			const definition = definitions.get(combatant.id);
+			if (!exact && !definition) {
+				result.failed++;
+				continue;
+			}
+			const prepared = exact ?? (definition ? this.findPreparedToken(handle, definition.id, border, claimed) : undefined);
+			const marker = prepared ?? this.createMarker(definition!, combatant,
+				position(CREATURE_SIZE_SQUARES[definition!.creatureSize ?? "medium"]));
+			if (!savedHistory) {
+				handle.saveToHistory();
+				savedHistory = true;
+			}
+			if (!this.linkToken(handle, state, combatant, marker, border)) {
+				result.failed++;
+				continue;
+			}
+			claimed.add(marker.id);
+			if (prepared) {
+				result.linked++;
+			} else {
+				(handle.config.markers ??= []).push(marker);
+				result.added++;
 			}
 		}
 
-		// 3. Name-based lookup
-		if (!markerDef) {
-			const matches = library.findMarkersByName(opts.name);
-			if (matches.length > 0) markerDef = matches[0];
+		if (result.added || result.linked) {
+			this.persistCombatLinks(handle, state);
+			this.commitMap(handle);
+		}
+		return result;
+	}
+
+	private combatMapConflict(handle: MapHandle, state: CombatState): string | undefined {
+		if (handle.config.type && handle.config.type !== "battlemap") return "Place encounter tokens on a battle map.";
+		if (state.mapId && state.mapId !== handle.mapId) {
+			return "Use Link Encounter → Active combat to move this encounter to this battle map.";
+		}
+		if (handle.config.linkedEncounter && handle.config.linkedEncounter !== state.encounterPath) {
+			return "Load the encounter linked to this map, or change its encounter link.";
+		}
+		return undefined;
+	}
+
+	private isCurrentMap(handle: MapHandle): boolean {
+		return this.handle === handle && handle.el.isConnected;
+	}
+
+	private markerInstances(handle: MapHandle): MarkerReference[] {
+		const markers: MapMarker[] = handle.config.markers ?? [];
+		return markers.flatMap(marker => [marker, ...(marker.tokenGroup?.members ?? [])]);
+	}
+
+	private exactLinks(handle: MapHandle, state: CombatState): Map<string, MarkerReference> {
+		const instances = this.markerInstances(handle);
+		const byId = new Map<string, MarkerReference | null>();
+		for (const marker of instances) byId.set(marker.id, byId.has(marker.id) ? null : marker);
+		const links = new Map<string, MarkerReference>();
+		const claimed = new Set<string>();
+		const liveIds = new Set(state.combatants.map(combatant => combatant.id));
+		for (const combatant of state.combatants) {
+			if (combatant.mapId !== handle.mapId || !combatant.mapInstanceId) continue;
+			const marker = byId.get(combatant.mapInstanceId);
+			if (!marker || claimed.has(marker.id)) continue;
+			if (marker.combatEncounterPath && marker.combatEncounterPath !== state.encounterPath) continue;
+			if (marker.combatantId && marker.combatantId !== combatant.id && liveIds.has(marker.combatantId)) continue;
+			links.set(combatant.id, marker);
+			claimed.add(marker.id);
+		}
+		for (const combatant of state.combatants) {
+			if (links.has(combatant.id) || (combatant.mapId && combatant.mapId !== handle.mapId)) continue;
+			const matching = instances.filter(instance => byId.get(instance.id) === instance && !claimed.has(instance.id) && instance.combatantId === combatant.id
+				&& (!instance.combatEncounterPath || instance.combatEncounterPath === state.encounterPath));
+			if (matching.length !== 1) continue;
+			const marker = matching[0]!;
+			links.set(combatant.id, marker);
+			claimed.add(marker.id);
+		}
+		return links;
+	}
+
+	private claimedMarkerIds(handle: MapHandle, state: CombatState, links: ReadonlyMap<string, MarkerReference>): Set<string> {
+		const claimed = new Set(Array.from(links.values(), marker => marker.id));
+		const liveIds = new Set(state.combatants.map(combatant => combatant.id));
+		const instanceIds = new Set<string>();
+		for (const marker of this.markerInstances(handle)) {
+			if (instanceIds.has(marker.id) || (marker.combatantId && liveIds.has(marker.combatantId)
+				&& (!marker.combatEncounterPath || marker.combatEncounterPath === state.encounterPath))) claimed.add(marker.id);
+			instanceIds.add(marker.id);
+		}
+		return claimed;
+	}
+
+	private findPreparedToken(handle: MapHandle, markerId: string, border: string | undefined, claimed: Set<string>): MarkerReference | undefined {
+		const candidates = this.markerInstances(handle).filter(marker => marker.markerId === markerId && !claimed.has(marker.id));
+		return (border ? candidates.find(marker => marker.borderColor?.toLowerCase() === border) : undefined)
+			?? candidates.find(marker => !marker.borderColor);
+	}
+
+	private normalized(value: string): string {
+		return value.trim().toLowerCase();
+	}
+
+	private async resolveMarkerDefinition(source: TokenSource, generated: Map<string, Promise<MarkerDefinition>>): Promise<MarkerDefinition> {
+		const library = this.plugin.markerLibrary;
+		const type: MarkerType = source.player ? "player" : source.friendly ? "npc" : "creature";
+		const linked = source.tokenId && library.getMarker(source.tokenId);
+		if (linked) return linked;
+		const note = source.notePath ? this.plugin.app.vault.getAbstractFileByPath(source.notePath) : null;
+		const fields = note instanceof TFile ? this.plugin.app.metadataCache.getFileCache(note)?.frontmatter : undefined;
+		const fromNote = typeof fields?.token_id === "string" && library.getMarker(fields.token_id);
+		if (fromNote) return fromNote;
+
+		if (source.notePath) {
+			const matching = library.getAllMarkers().find(marker => marker.combatNotePath === source.notePath);
+			if (matching) return matching;
+		} else if (!source.tokenId) {
+			const matches = library.findMarkersByName(source.name).filter(marker => marker.type === type && !marker.combatNotePath);
+			if (matches.length === 1) return matches[0]!;
 		}
 
-		// 4. Auto-create
-		if (!markerDef) {
-			const isPlayer = opts.player ?? false;
-			const isFriendly = opts.friendly ?? false;
-			const id = library.generateId();
-			const now = Date.now();
-			markerDef = {
-				id,
-				name: opts.name,
-				type: isPlayer ? "player" : isFriendly ? "npc" : "creature",
-				icon: isPlayer ? "🛡️" : isFriendly ? "🧑" : "👹",
-				backgroundColor: isPlayer ? "#2563eb" : isFriendly ? "#16a34a" : "#dc2626",
-				borderColor: "#ffffff",
-				creatureSize: "medium" as CreatureSize,
-				createdAt: now,
-				updatedAt: now,
-			} as MarkerDefinition;
-			await library.setMarker(markerDef);
-		}
+		const key = JSON.stringify([source.notePath, source.tokenId, this.normalized(source.name), type]);
+		const inProgress = generated.get(key);
+		if (inProgress) return inProgress;
+		const size: string = typeof fields?.size === "string" ? this.normalized(fields.size) : "medium";
+		const creatureSize: CreatureSize = Object.prototype.hasOwnProperty.call(CREATURE_SIZE_SQUARES, size) ? size as CreatureSize : "medium";
+		const now = Date.now();
+		const definition: MarkerDefinition = {
+			id: library.generateId(),
+			name: source.name,
+			type,
+			icon: source.player ? "🛡️" : source.friendly ? "🧑" : "👹",
+			backgroundColor: source.player ? "#2563eb" : source.friendly ? "#16a34a" : "#dc2626",
+			borderColor: "#ffffff",
+			combatNotePath: source.notePath,
+			creatureSize,
+			createdAt: now,
+			updatedAt: now,
+		};
+		const creating = library.setMarker(definition).then(() => definition);
+		generated.set(key, creating);
+		return creating;
+	}
 
-		// ── Extract border color from display name (e.g. "Goblin (Blue)") ──
-		const borderColor = this.extractBorderColor(opts.display);
-
-		// ── Duplicate check (same markerId + same borderColor) ──
-		if (this.hasMarkerOnMap(markerDef.id, borderColor)) {
-			return { success: false, reason: `"${opts.display ?? opts.name}" is already on the map` };
-		}
-
-		// ── Compute position (find empty grid cell) ──
-		const gsW = config.gridSizeW || config.gridSize || 70;
-		const gsH = config.gridSizeH || config.gridSize || 70;
-		const squares = CREATURE_SIZE_SQUARES[(markerDef.creatureSize as CreatureSize) || "medium"] || 1;
-		const position = this.findOpenPosition(config, gsW, gsH, squares);
-
-		// ── Determine layer ──
-		const isAlly = opts.player || opts.friendly;
-		const layer: Layer = isAlly ? "Player" : "DM";
-
-		// ── Create MarkerReference ──
-		const markerRef: any = {
-			id: `marker_inst_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`,
-			markerId: markerDef.id,
+	private createMarker(definition: MarkerDefinition, source: TokenSource, position: MarkerReference["position"]): MarkerReference {
+		const { darkvision, blindsight, tremorsense, truesight } = definition;
+		return {
+			id: `marker_inst_${crypto.randomUUID()}`,
+			markerId: definition.id,
 			position,
 			placedAt: Date.now(),
-			layer,
+			layer: source.player || source.friendly ? "Player" : "DM",
+			darkvision, blindsight, tremorsense, truesight,
 		};
+	}
 
-		// Apply per-instance border color from display name
-		if (borderColor) {
-			markerRef.borderColor = borderColor;
-		}
+	private linkToken(handle: MapHandle, state: CombatState, combatant: Combatant, marker: MarkerReference, border?: string): boolean {
+		const tracker = this.plugin.combatTracker;
+		if (!tracker.linkCombatantToMap(combatant.id, handle.mapId, marker.id, border)) return false;
+		const linked = tracker.getState()?.combatants.find(row => row.id === combatant.id);
+		marker.combatantId = combatant.id;
+		marker.combatEncounterPath = state.encounterPath;
+		const assignedColor = linked && getCombatantBorderColor(linked);
+		if (assignedColor) marker.borderColor = assignedColor;
+		return true;
+	}
 
-		// ── Apply to map ──
-		saveToHistory();
-		config.markers.push(markerRef);
-		redrawAnnotations();
-		syncPlayerView();
-		save();
+	private persistCombatLinks(handle: MapHandle, state: CombatState): void {
+		if (state.encounterPath) handle.config.linkedEncounter = state.encounterPath;
+		void this.plugin.combatTracker.saveCombat().catch(error => {
+			console.error("[MapController] Could not save combat token links", error);
+			new Notice("Token links are active, but saving combat failed.");
+		});
+	}
 
-		return { success: true, instanceId: markerRef.id };
+	private commitMap(handle: MapHandle): void {
+		handle.redrawAnnotations();
+		handle.syncPlayerView();
+		handle.save();
 	}
 
 	/**

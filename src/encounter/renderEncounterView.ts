@@ -1,7 +1,7 @@
 import { App, Notice, TFile } from "obsidian";
 import { ConfirmModal } from "../utils/ConfirmModal";
 import type DndCampaignHubPlugin from "../main";
-import { updateYamlFrontmatter } from "../utils/YamlFrontmatter";
+import { updateAuthoringFrontmatter } from "../automation/frontmatter";
 import { resolveMemberHealth } from "../party/PartyManager";
 import { isNoteMapping } from "./EncounterTrapNote";
 
@@ -26,6 +26,7 @@ function mapEncounterCreatures(fm: any) {
 		return {
 			name: c.name,
 			count: c.count ?? 1,
+			colors: Array.isArray(c.colors) ? c.colors : undefined,
 			initiative: c.initiative ?? inferredInitiative,
 			initiativeCounts: Array.isArray(c.initiative_counts) ? c.initiative_counts : c.initiativeCounts,
 			fixedInitiative: c.fixed_initiative ?? c.fixedInitiative ?? !!initiativeMatch,
@@ -54,17 +55,13 @@ async function appendCreaturesToActiveEncounter(plugin: DndCampaignHubPlugin, cr
 	if (!(file instanceof TFile)) return false;
 
 	try {
-		const content = await plugin.app.vault.read(file);
-		const nextContent = updateYamlFrontmatter(content, (frontmatter) => {
+		await plugin.app.vault.process(file, content => updateAuthoringFrontmatter(content, (frontmatter) => {
 			const existing = Array.isArray(frontmatter.creatures) ? frontmatter.creatures : [];
 			return {
 				...frontmatter,
 				creatures: [...existing, ...structuredClone(creatures)],
 			};
-		});
-		if (nextContent !== content) {
-			await plugin.app.vault.modify(file, nextContent);
-		}
+		}));
 		return true;
 	} catch (error) {
 		console.error("[EncounterView] Failed to append encounter creatures:", error);
@@ -139,15 +136,18 @@ export async function startEncounterFromFile(plugin: DndCampaignHubPlugin, encou
 
 	const encounterName = fm.name || encounterFile.basename;
 	const mappedCreatures = mapEncounterCreatures(fm);
+	const initialization = plugin.combatTracker.getCombatInitializationId();
 	const partyMembers = await resolveEncounterPartyMembers(plugin, encounterFile.path, fm);
+	if (plugin.combatTracker.getCombatInitializationId() !== initialization) return;
 
-	await plugin.combatTracker.startFromEncounter(
+	const started = await plugin.combatTracker.startFromEncounter(
 		encounterName,
 		mappedCreatures,
 		partyMembers,
 		fm.use_color_names ?? true,
 		encounterFile.path,
 	);
+	if (!started) return;
 
 	await plugin.openCombatTracker();
 }

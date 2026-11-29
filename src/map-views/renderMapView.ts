@@ -32,6 +32,8 @@ import { EnvAssetPickerModal } from "../envasset/EnvAssetPickerModal";
 import type { EnvAssetInstance, EnvAssetDefinition, TransformHandle } from "../envasset/EnvAssetTypes";
 import { TRANSFORM_HANDLE_SIZE, ROTATION_HANDLE_OFFSET } from "../envasset/EnvAssetTypes";
 import { versionMapResourcePath } from "../map/resourcePath";
+import { addTokenContextMenuHeader } from "../map/tokenContextMenu";
+import { findCombatantMapToken } from "../utils/combatTokenMatching";
 import {
   HexcrawlTracker,
   HexProcedureModal,
@@ -60,6 +62,7 @@ import type { TerrainType, HexTerrain, HexcrawlState, TerrainPickerState, Hexcra
 class MapEncounterSetupModal extends Modal {
 	private selectedEncounterPath = '';
 	private encounterFiles: TFile[] = [];
+	private loadRequest = 0;
 
 	constructor(
 		app: App,
@@ -136,6 +139,7 @@ class MapEncounterSetupModal extends Modal {
 	}
 
 	onClose() {
+		this.loadRequest++;
 		this.contentEl.empty();
 	}
 
@@ -145,6 +149,11 @@ class MapEncounterSetupModal extends Modal {
 	}
 
 	private async linkAndLoad(path: string) {
+		const mapIsCurrent = this.plugin.mapController.captureActiveRenderer(this.config, this.sourceEl);
+		if (!mapIsCurrent) {
+			new Notice('Open the active battle map before linking an encounter.');
+			return;
+		}
 		const file = this.plugin.app.vault.getAbstractFileByPath(path);
 		if (!(file instanceof TFile)) {
 			new Notice('Encounter file not found');
@@ -154,12 +163,17 @@ class MapEncounterSetupModal extends Modal {
 		const cache = this.plugin.app.metadataCache.getFileCache(file);
 		const fm = cache?.frontmatter || {};
 		const encounterName = fm.name || fm.encounter_name || file.basename;
+		const tracker = this.plugin.combatTracker;
+		const request = ++this.loadRequest;
+		const activeIdentity = tracker.getCombatIdentity();
+		const initialization = tracker.getCombatInitializationId();
+		const initialLink = this.config.linkedEncounter;
+		const requestIsCurrent = () => request === this.loadRequest && mapIsCurrent()
+			&& this.config.linkedEncounter === initialLink && this.plugin.app.vault.getAbstractFileByPath(path) === file;
 
-		this.config.linkedEncounter = file.path;
-		this.config.showInitiativeInPlayerView = true;
-
-		if (this.plugin.combatTracker.hasSavedState(encounterName)) {
-			this.plugin.combatTracker.resumeCombat(encounterName);
+		let loaded: boolean;
+		if (this.plugin.settings.combatStates?.[encounterName]?.encounterPath === path) {
+			loaded = tracker.resumeCombat(encounterName);
 		} else {
 			const mappedCreatures = (fm.creatures || []).map((c: any) => {
 				const name = String(c.name ?? '');
@@ -169,6 +183,7 @@ class MapEncounterSetupModal extends Modal {
 				return {
 					name: c.name,
 					count: c.count ?? 1,
+					colors: Array.isArray(c.colors) ? c.colors : undefined,
 					initiative: c.initiative ?? inferredInitiative,
 					initiativeCounts: Array.isArray(c.initiative_counts) ? c.initiative_counts : c.initiativeCounts,
 					fixedInitiative: c.fixed_initiative ?? c.fixedInitiative ?? !!initiativeMatch,
@@ -190,7 +205,8 @@ class MapEncounterSetupModal extends Modal {
 
 			const partyMembers = await resolveEncounterPartyMembers(this.plugin, file.path, fm);
 
-			await this.plugin.combatTracker.startFromEncounter(
+			if (!requestIsCurrent() || tracker.getCombatInitializationId() !== initialization) return;
+			loaded = await tracker.startFromEncounter(
 				encounterName,
 				mappedCreatures,
 				partyMembers,
@@ -199,10 +215,15 @@ class MapEncounterSetupModal extends Modal {
 			);
 		}
 
+		if (!loaded || !requestIsCurrent() || tracker.getCombatInitializationId() !== initialization + 1
+			|| tracker.getCombatIdentity() !== activeIdentity + 1
+			|| tracker.getState()?.encounterPath !== path || !tracker.bindMap(this.config.mapId, true)) return;
+		this.config.linkedEncounter = path;
+		this.config.showInitiativeInPlayerView = true;
 		this.plugin.saveMapAnnotations(this.config, this.sourceEl);
-		await this.plugin.openCombatTracker();
 		this.onComplete();
 		this.close();
+		await this.plugin.openCombatTracker();
 		new Notice(`✅ Linked and loaded "${encounterName}"`);
 	}
 }
@@ -2017,7 +2038,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 							},
 							placedAt: Date.now()
 						};
+						delete duplicate.combatantId;
+						delete duplicate.combatEncounterPath;
 						config.markers.push(duplicate);
+						plugin.mapController.notifyTokenPlaced(duplicate.id);
 						selectedElementForDuplication = { type: 'marker', index: config.markers.length - 1 };
 						new Notice('Token duplicated');
 						break;
@@ -2613,22 +2637,21 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		// the "View as" to the matching player token so the projected player view
 		// shows that PC's vision. Enemy creatures fall back to "All Players".
 		if (plugin.combatTracker) {
-			let ctPrevTurnIndex = -1;
+			let ctPrevCombatantId: string | undefined;
 			let ctPrevRound = -1;
 			const unsubCombatVision = plugin.combatTracker.onChange((state) => {
 				if (!el.isConnected) return;
-				if (!state || !state.started) {
-					ctPrevTurnIndex = -1;
+				if (!state?.started || (state.mapId && state.mapId !== config.mapId)
+					|| (config.linkedEncounter && config.linkedEncounter !== state.encounterPath)) {
+					ctPrevCombatantId = undefined;
 					ctPrevRound = -1;
 					return;
 				}
-				// Only act when the turn actually changed
-				if (state.turnIndex === ctPrevTurnIndex && state.round === ctPrevRound) return;
-				ctPrevTurnIndex = state.turnIndex;
-				ctPrevRound = state.round;
-
 				const combatant = state.combatants[state.turnIndex];
 				if (!combatant) return;
+				if (combatant.id === ctPrevCombatantId && state.round === ctPrevRound) return;
+				ctPrevCombatantId = combatant.id;
+				ctPrevRound = state.round;
 
 				// Collect vision-eligible tokens (player tokens + "Show to Players")
 				const visionTokens = (config.markers || []).filter((m: any) => {
@@ -2637,49 +2660,13 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 
 				let matchedMarker: any = null;
 				if (combatant.player || combatant.friendly) {
-					// First try direct tokenId match
-					if (combatant.tokenId) {
-						matchedMarker = visionTokens.find((m: any) =>
-							m.markerId === combatant.tokenId ||
-							(isTokenGroup(m) && (m.tokenGroup.members || []).some((member: any) => member.markerId === combatant.tokenId))
-						);
-					}
-
-					// Fallback: vault note token_id
-					if (!matchedMarker && combatant.notePath) {
+					let noteTokenId: string | undefined;
+					if (combatant.notePath) {
 						const noteFile = plugin.app.vault.getAbstractFileByPath(combatant.notePath);
-						if (noteFile instanceof TFile) {
-							const noteCache = plugin.app.metadataCache.getFileCache(noteFile);
-							const noteTokenId = noteCache?.frontmatter?.token_id;
-							if (noteTokenId) {
-								matchedMarker = visionTokens.find((m: any) =>
-									m.markerId === noteTokenId ||
-									(isTokenGroup(m) && (m.tokenGroup.members || []).some((member: any) => member.markerId === noteTokenId))
-								);
-							}
-						}
+						if (noteFile instanceof TFile) noteTokenId = plugin.app.metadataCache.getFileCache(noteFile)?.frontmatter?.token_id;
 					}
-
-					// Fallback: name-based matching
-					if (!matchedMarker) {
-						matchedMarker = visionTokens.find((m: any) => {
-							if (isTokenGroup(m)) {
-								const displayName = (combatant.display || '').toLowerCase();
-								const baseName = (combatant.name || '').toLowerCase();
-								return (m.tokenGroup.members || []).some((member: any) => {
-									const memberDef = member.markerId ? plugin.markerLibrary.getMarker(member.markerId) : null;
-									const memberName = (memberDef?.name || member.name || '').toLowerCase();
-									return !!memberName && (displayName === memberName || baseName === memberName || displayName.startsWith(memberName));
-								});
-							}
-							const markerDef = plugin.markerLibrary.getMarker(m.markerId);
-							if (!markerDef) return false;
-							const markerName = markerDef.name.toLowerCase();
-							const displayName = (combatant.display || '').toLowerCase();
-							const baseName = (combatant.name || '').toLowerCase();
-							return displayName === markerName || baseName === markerName || displayName.startsWith(markerName);
-						});
-					}
+					matchedMarker = findCombatantMapToken(combatant, config.mapId, visionTokens,
+						id => plugin.markerLibrary.getMarker(id), state.encounterPath, noteTokenId) ?? null;
 				}
 
 				if (matchedMarker && selectedVisionTokenId !== matchedMarker.id) {
@@ -10573,6 +10560,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					
 					saveToHistory();
 					config.markers.push(markerRef);
+					plugin.mapController.notifyTokenPlaced(markerRef.id);
 					redrawAnnotations();
 					if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
 					plugin.saveMapAnnotations(config, el);
@@ -12920,11 +12908,22 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						e.preventDefault();
 						
 						// Create context menu
-						const contextMenu = document.createElement('div');
+						const menuDocument = viewport.ownerDocument;
+						const contextMenu = menuDocument.createElement('div');
 						contextMenu.addClass('dnd-map-context-menu');
 						contextMenu.style.position = 'fixed';
 						contextMenu.style.left = `${e.clientX}px`;
 						contextMenu.style.top = `${e.clientY}px`;
+						addTokenContextMenuHeader(contextMenu, plugin.app, {
+							name: getMarkerDisplayName(m),
+							marker: m,
+							markerType: mDef?.type,
+							combatNotePath: mDef?.combatNotePath,
+							isGroup: isTokenGroup(m),
+							mapId: config.mapId,
+							linkedEncounter: config.linkedEncounter,
+							combat: plugin.combatTracker.getState(),
+						});
 
 						if (mDef) {
 							const editOption = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
@@ -13907,12 +13906,11 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						});
 						
 						// Add to body and remove on outside click
-						document.body.appendChild(contextMenu);
+						menuDocument.body.appendChild(contextMenu);
 
 						// Center on viewport after appending (so we know menu dimensions)
 						const menuRect = contextMenu.getBoundingClientRect();
-						const viewportWidth = window.innerWidth;
-						const viewportHeight = window.innerHeight;
+						const { innerWidth: viewportWidth, innerHeight: viewportHeight } = menuDocument.defaultView ?? window;
 						const centerLeft = Math.max(10, (viewportWidth - menuRect.width) / 2);
 						const centerTop = Math.max(10, (viewportHeight - menuRect.height) / 2);
 						contextMenu.style.left = `${centerLeft}px`;
@@ -13921,10 +13919,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						const removeMenu = (event: MouseEvent) => {
 							if (!contextMenu.contains(event.target as Node)) {
 								if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-								document.removeEventListener('click', removeMenu);
+								menuDocument.removeEventListener('click', removeMenu);
 							}
 						};
-						setTimeout(() => document.addEventListener('click', removeMenu), 10);
+						setTimeout(() => menuDocument.addEventListener('click', removeMenu), 10);
 						
 						return;
 					}
@@ -14617,23 +14615,37 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 
 			// ── Link Encounter ──
 			const linkEncounterBtn = controls.createEl('button', {
-				text: config.linkedEncounter ? `🔗 ${config.linkedEncounter.split('/').pop()?.replace('.md', '') || 'Linked'}` : '🔗 Link Encounter',
 				cls: 'dnd-map-toggle-btn',
-				attr: { title: config.linkedEncounter || 'Link an encounter note to this map' },
 			});
+			const refreshEncounterLink = () => {
+				const state = plugin.combatTracker.getState();
+				const active = state?.mapId === config.mapId ? state : null;
+				const label = config.linkedEncounter
+					? config.linkedEncounter.split('/').pop()?.replace(/\.md$/, '')
+					: active?.encounterName;
+				linkEncounterBtn.textContent = label ? `🔗 ${label}` : '🔗 Link Encounter';
+				linkEncounterBtn.title = config.linkedEncounter || active?.encounterName || 'Link an encounter to this map';
+			};
+			refreshEncounterLink();
 			linkEncounterBtn.addEventListener('click', (evt: MouseEvent) => {
 				const menu = new Menu();
 
 				// Option 1: Link from active combat
 				const combatState = plugin.combatTracker.getState();
-				if (combatState?.encounterPath) {
-					const label = combatState.encounterName || combatState.encounterPath.split('/').pop()?.replace('.md', '') || 'Active Combat';
+				const combatIdentity = plugin.combatTracker.getCombatIdentity();
+				if (combatState) {
+					const label = combatState.encounterName || 'Active Combat';
 					menu.addItem((item) =>
 						item.setTitle(`⚔️ Active: ${label}`).setIcon('swords').onClick(() => {
-							config.linkedEncounter = combatState.encounterPath;
+							if (!el.isConnected || plugin.combatTracker.getCombatIdentity() !== combatIdentity) {
+								new Notice('The active encounter changed. Choose the link again.');
+								return;
+							}
+							if (!plugin.combatTracker.bindMap(config.mapId, true)) return;
+							config.linkedEncounter = combatState.encounterPath || '';
 							plugin.saveMapAnnotations(config, el);
-							linkEncounterBtn.textContent = `🔗 ${label}`;
-							linkEncounterBtn.title = combatState.encounterPath || '';
+							refreshEncounterLink();
+							(viewport as any)._syncPlayerView?.();
 							new Notice(`✅ Map linked to encounter "${label}"`);
 						}),
 					);
@@ -14651,29 +14663,33 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					const isCurrent = config.linkedEncounter === ef.path;
 					menu.addItem((item) =>
 						item.setTitle(`${isCurrent ? '✓ ' : ''}${name}`).onClick(() => {
+							if (!el.isConnected) return;
 							config.linkedEncounter = ef.path;
+							if (plugin.combatTracker.getState()?.encounterPath === ef.path) plugin.combatTracker.bindMap(config.mapId, true);
+							else plugin.combatTracker.unbindMap(config.mapId);
 							plugin.saveMapAnnotations(config, el);
-							linkEncounterBtn.textContent = `🔗 ${name}`;
-							linkEncounterBtn.title = ef.path;
+							refreshEncounterLink();
+							(viewport as any)._syncPlayerView?.();
 							new Notice(`✅ Map linked to encounter "${name}"`);
 						}),
 					);
 				}
 
-				if (encounterFiles.length === 0 && !combatState?.encounterPath) {
+				if (encounterFiles.length === 0 && !combatState) {
 					menu.addItem((item) => item.setTitle('No encounters found').setDisabled(true));
 				}
 
 				// Option 3: Unlink
-				if (config.linkedEncounter) {
+				if (config.linkedEncounter || combatState?.mapId === config.mapId) {
 					menu.addSeparator();
 					menu.addItem((item) =>
 						item.setTitle('✕ Unlink Encounter').setIcon('x').onClick(() => {
+							if (!el.isConnected) return;
 							config.linkedEncounter = '';
+							plugin.combatTracker.unbindMap(config.mapId);
 							config.showInitiativeInPlayerView = false;
 							plugin.saveMapAnnotations(config, el);
-							linkEncounterBtn.textContent = '🔗 Link Encounter';
-							linkEncounterBtn.title = 'Link an encounter note to this map';
+							refreshEncounterLink();
 							if ((viewport as any)._syncPlayerView) {
 								(viewport as any)._syncPlayerView();
 							}
@@ -14685,75 +14701,11 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				menu.showAtMouseEvent(evt);
 			});
 
-			// Import tokens from Combat Tracker or Initiative Tracker encounter
 			const itImportBtn = controls.createEl('button', {
 				text: '⚔️ Import Encounter Tokens',
-				cls: 'dnd-map-toggle-btn'
+				cls: 'dnd-map-toggle-btn',
 			});
-			itImportBtn.addEventListener('click', async () => {
-				// Color name → hex mapping for border colors
-				const COLOR_NAME_TO_HEX: Record<string, string> = {
-					'red': '#ff0000', 'blue': '#3399ff', 'green': '#00cc44', 'yellow': '#ffcc00',
-					'purple': '#9933ff', 'orange': '#ff6600', 'pink': '#ff66cc', 'cyan': '#00cccc',
-					'magenta': '#ff00ff', 'lime': '#88ff00', 'teal': '#009999', 'gold': '#ffd700',
-					'brown': '#8B4513', 'black': '#333333', 'white': '#ffffff', 'gray': '#808080',
-					'grey': '#808080', 'indigo': '#4b0082', 'violet': '#ee82ee', 'silver': '#c0c0c0',
-					'bronze': '#cd7f32', 'crimson': '#dc143c', 'coral': '#ff7f50', 'maroon': '#800000',
-				};
-				// Auto-assign border colors for duplicate creatures (same order as encounter builder)
-				const AUTO_BORDER_COLORS = [
-					'#ff0000', '#3399ff', '#00cc44', '#ffcc00', '#9933ff', '#ff6600',
-					'#ff66cc', '#00cccc', '#ff00ff', '#88ff00', '#009999', '#ffd700',
-				];
-
-				// Use our Combat Tracker's active state
-				const combatState = plugin.combatTracker.getState();
-				let creatures: any[];
-
-				if (combatState && combatState.combatants.length > 0) {
-					// Map our Combatant[] to the shape the import loop expects
-					creatures = combatState.combatants.map((c: any) => ({
-						name: c.name,
-						display: c.display,
-						player: c.player,
-						friendly: c.friendly,
-						path: c.notePath,
-						note: c.notePath,
-						tokenId: c.tokenId,
-					}));
-				} else {
-					new Notice('\u26a0\ufe0f No active combat — run an encounter first');
-					return;
-				}
-
-				// Get existing markers on the map to check for duplicates and prepared tokens
-				if (!Array.isArray(config.markers)) {
-					config.markers = [];
-				}
-				const existingMarkers = config.markers;
-				const existingMarkerKeys = new Set<string>();
-				const claimedExistingMarkerIds = new Set<string>();
-				const normaliseName = (value: string) => value.toLowerCase().trim();
-				const normaliseColor = (value?: string) => (value || '').toLowerCase().trim();
-				const markerKey = (name: string, borderColor?: string) => `${normaliseName(name)}|${normaliseColor(borderColor)}`;
-				existingMarkers.forEach((m: any) => {
-					const markerDef = m.markerId ? plugin.markerLibrary.getMarker(m.markerId) : null;
-					if (markerDef) {
-						// Track both name and borderColor for exact duplicate detection
-						existingMarkerKeys.add(markerKey(markerDef.name, m.borderColor));
-					}
-				});
-
-				// Group creatures by base name to detect duplicates
-				const creaturesByName = new Map<string, any[]>();
-				for (const c of creatures) {
-					const baseName = c.name || c.display || 'Unknown';
-					if (!creaturesByName.has(baseName)) {
-						creaturesByName.set(baseName, []);
-					}
-					creaturesByName.get(baseName)!.push(c);
-				}
-
+			const createImportPositioner = () => {
 				// Calculate grid placement — uses a compact layout that stays within map bounds
 				const _ciGsW = config.gridSizeW || config.gridSize || 70;
 				const _ciGsH = config.gridSizeH || config.gridSize || 70;
@@ -14794,7 +14746,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					}
 					return 1;
 				};
-				existingMarkers.forEach((m: any) => {
+				(config.markers || []).forEach((m: any) => {
 					if (m?.position) claimGridFootprint(m.position, getPlacedMarkerSizeSquares(m));
 				});
 				const importCenter = (() => {
@@ -14810,7 +14762,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				})();
 				const anchorColRaw = Math.floor((importCenter.x - ox) / _ciGsW);
 				const anchorRowRaw = Math.floor((importCenter.y - oy) / _ciGsH);
-				const findImportPosition = (sizeSquares: number): { x: number; y: number } => {
+				return (sizeSquares: number): { x: number; y: number } => {
 					const span = gridSpanForSize(sizeSquares);
 					const mapCols = Math.max(1, Math.floor((mapW - ox) / _ciGsW));
 					const mapRows = Math.max(1, Math.floor((mapH - oy) / _ciGsH));
@@ -14858,219 +14810,28 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					}
 					return choose(anchorCol, anchorRow);
 				};
-
-				let addedCount = 0;
-				let updatedCount = 0;
-				let skippedCount = 0;
-				let errorCount = 0;
-				saveToHistory();
-
-				console.log(`[DnD-Map] Import Encounter Tokens: ${creatures.length} creatures in IT state, map=${mapW}x${mapH}, grid=${_ciGsW}x${_ciGsH}px (${totalCols}x${totalRows} cells)`);
-				for (const [name, insts] of creaturesByName) {
-					console.log(`[DnD-Map]   Group "${name}": ${insts.length} instance(s)`);
-				}
-
-				for (const [baseName, instances] of creaturesByName) {
-					const isMultiple = instances.length > 1;
-
-					for (let i = 0; i < instances.length; i++) {
-					  try {
-						const creature = instances[i];
-						const displayName = creature.display || creature.name || 'Unknown';
-						const isPlayer = creature.player === true;
-						const isFriendly = creature.friendly === true;
-
-						// Determine border color:
-						// 1. If creature display has "(ColorName)" → use that color
-						// 2. If multiple of same creature → auto-assign from color palette
-						let borderColor: string | undefined;
-						const colorMatch = displayName.match(/\((\w+)\)\s*$/);
-						if (colorMatch) {
-							const colorName = colorMatch[1].toLowerCase();
-							borderColor = COLOR_NAME_TO_HEX[colorName] || undefined;
-						}
-						if (!borderColor && isMultiple) {
-							borderColor = AUTO_BORDER_COLORS[i % AUTO_BORDER_COLORS.length];
-						}
-
-						// Find or create a marker definition in the library
-						// For PCs/NPCs with a vault path, resolve via token_id for exact match
-						const markerType: MarkerType = isPlayer ? 'player' : (isFriendly ? 'npc' : 'creature');
-						let markerDef: MarkerDefinition | undefined;
-
-						// Try direct tokenId from combat tracker first
-						if (creature.tokenId) {
-							markerDef = plugin.markerLibrary.getMarker(creature.tokenId);
-						}
-
-						// Try to resolve creature vault path from state data
-						const creaturePath = creature.path || creature.note;
-						let resolvedNoteFile: TFile | null = null;
-						if (!markerDef && creaturePath && typeof creaturePath === 'string') {
-							const noteFile = plugin.app.vault.getAbstractFileByPath(creaturePath);
-							if (noteFile instanceof TFile) {
-								resolvedNoteFile = noteFile;
-								const noteCache = plugin.app.metadataCache.getFileCache(noteFile);
-								const noteTokenId = noteCache?.frontmatter?.token_id;
-								if (noteTokenId) {
-									markerDef = plugin.markerLibrary.getMarker(noteTokenId);
-								}
-							}
-						}
-
-						// Fallback: name-based lookup (for creatures without vault notes)
-						if (!markerDef) {
-							markerDef = plugin.markerLibrary.getAllMarkers().find(
-								(m: MarkerDefinition) => m.name.toLowerCase() === baseName.toLowerCase() && m.type === markerType
-							);
-						}
-						// Also try matching against any type (player/npc/creature)
-						if (!markerDef) {
-							markerDef = plugin.markerLibrary.getAllMarkers().find(
-								(m: MarkerDefinition) => m.name.toLowerCase() === baseName.toLowerCase()
-									&& ['player', 'npc', 'creature'].includes(m.type)
-							);
-						}
-						if (!markerDef) {
-							// Create a new marker definition — resolve creature size from vault note or IT data
-							let creatureSize: CreatureSize = 'medium';
-							// Try reading size from the creature's vault note frontmatter
-							if (resolvedNoteFile) {
-								const noteCache = plugin.app.metadataCache.getFileCache(resolvedNoteFile);
-								const fmSize = noteCache?.frontmatter?.size;
-								if (fmSize && typeof fmSize === 'string') {
-									const normalised = fmSize.toLowerCase().trim();
-									if (normalised in CREATURE_SIZE_SQUARES) {
-										creatureSize = normalised as CreatureSize;
-									}
-								}
-							}
-							// Also check IT creature data (some IT versions expose size)
-							if (creatureSize === 'medium' && creature.size && typeof creature.size === 'string') {
-								const normalised = creature.size.toLowerCase().trim();
-								if (normalised in CREATURE_SIZE_SQUARES) {
-									creatureSize = normalised as CreatureSize;
-								}
-							}
-
-							const icon = isPlayer ? '🛡️' : (isFriendly ? '🧑' : '👹');
-							const bgColor = isPlayer ? '#2563eb' : (isFriendly ? '#16a34a' : '#dc2626');
-							const id = plugin.markerLibrary.generateId();
-							const now = Date.now();
-							markerDef = {
-								id,
-								name: baseName,
-								type: markerType,
-								icon,
-								backgroundColor: bgColor,
-								borderColor: '#ffffff',
-								creatureSize,
-								createdAt: now,
-								updatedAt: now,
-							} as MarkerDefinition;
-							await plugin.markerLibrary.setMarker(markerDef);
-							console.log(`[DnD-Map]   Created new marker def "${baseName}" (size=${creatureSize})`);
-						}
-
-						// Check for duplicate: same base name + same border color already on map.
-						const dupeKey = markerKey(baseName, borderColor);
-						if (existingMarkerKeys.has(dupeKey)) {
-							console.log(`[DnD-Map]   SKIP duplicate "${displayName}" (key=${dupeKey})`);
-							skippedCount++;
-							continue;
-						}
-
-						// If this encounter slot needs a concrete color and the matching token is
-						// already staged on the map without an instance color, color that token
-						// instead of adding a duplicate. This preserves prep-time placement.
-						if (borderColor) {
-							const preparedMarker = existingMarkers.find((m: any) => {
-								if (!m?.id || claimedExistingMarkerIds.has(m.id)) return false;
-								if (m.borderColor) return false;
-								if (m.markerId === markerDef!.id) return true;
-
-								const existingDef = m.markerId ? plugin.markerLibrary.getMarker(m.markerId) : null;
-								return existingDef?.name && normaliseName(existingDef.name) === normaliseName(baseName);
-							});
-
-							if (preparedMarker) {
-								preparedMarker.borderColor = borderColor;
-								claimedExistingMarkerIds.add(preparedMarker.id);
-								existingMarkerKeys.add(dupeKey);
-								updatedCount++;
-								console.log(`[DnD-Map]   COLOR "${displayName}" on prepared token ${preparedMarker.id} (${borderColor})`);
-								continue;
-							}
-						}
-
-						// Calculate grid-snapped position
-						const sizeSquares = CREATURE_SIZE_SQUARES[markerDef.creatureSize || 'medium'] || 1;
-						const importPosition = findImportPosition(sizeSquares);
-						const posX = importPosition.x;
-						const posY = importPosition.y;
-
-						// Create marker reference
-						// Enemy creatures go to DM layer (hidden from players), players/friendlies to Player layer
-						const tokenLayer = (!isPlayer && !isFriendly) ? 'DM' : 'Player';
-						const markerRef: any = {
-							id: `marker_inst_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-							markerId: markerDef.id,
-							position: { x: posX, y: posY },
-							placedAt: Date.now(),
-							layer: tokenLayer,
-						};
-
-						// Set per-instance border color
-						if (borderColor) {
-							markerRef.borderColor = borderColor;
-						}
-
-						// Auto-apply vision fields from marker definition
-						if (markerDef.darkvision && markerDef.darkvision > 0) {
-							markerRef.darkvision = markerDef.darkvision;
-						}
-						if (markerDef.blindsight && markerDef.blindsight > 0) {
-							markerRef.blindsight = markerDef.blindsight;
-						}
-						if (markerDef.tremorsense && markerDef.tremorsense > 0) {
-							markerRef.tremorsense = markerDef.tremorsense;
-						}
-						if (markerDef.truesight && markerDef.truesight > 0) {
-							markerRef.truesight = markerDef.truesight;
-						}
-
-						config.markers.push(markerRef);
-						existingMarkerKeys.add(dupeKey); // Prevent duplicates within this batch
-						addedCount++;
-						console.log(`[DnD-Map]   ADD "${displayName}" → layer=${tokenLayer}, size=${markerDef.creatureSize}, pos=(${posX.toFixed(0)},${posY.toFixed(0)})`);
-
-					  } catch (creatureError) {
-						console.error(`[DnD-Map]   ERROR importing "${baseName}" instance ${i}:`, creatureError);
-						errorCount++;
-					  }
+			};
+			itImportBtn.addEventListener('click', async () => {
+				itImportBtn.disabled = true;
+				try {
+					const result = await plugin.mapController.importEncounterTokens(el, createImportPositioner);
+					if (result.reason) {
+						new Notice(result.reason);
+						return;
 					}
+					if (result.added || result.linked) {
+						updateGridToolsVisibility();
+						refreshVisionSelector();
+						refreshEncounterLink();
+					}
+					const parts: string[] = [];
+					if (result.added) parts.push(`Added ${result.added} encounter token${result.added === 1 ? '' : 's'}`);
+					if (result.linked) parts.push(`Linked ${result.linked} existing token${result.linked === 1 ? '' : 's'}`);
+					if (result.failed) parts.push(`${result.failed} failed`);
+					new Notice(parts.join('. ') || 'All encounter tokens are already on this map.');
+				} finally {
+					itImportBtn.disabled = false;
 				}
-
-				if (addedCount > 0 || updatedCount > 0) {
-					redrawAnnotations();
-					if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-					plugin.saveMapAnnotations(config, el);
-					updateGridToolsVisibility();
-					refreshVisionSelector();
-				}
-
-				const parts: string[] = [];
-				if (addedCount > 0) parts.push(`✅ Added ${addedCount} token${addedCount > 1 ? 's' : ''} from encounter`);
-				if (updatedCount > 0) parts.push(`colored ${updatedCount} prepared token${updatedCount > 1 ? 's' : ''}`);
-				if (skippedCount > 0) parts.push(`${skippedCount} skipped`);
-				if (errorCount > 0) parts.push(`${errorCount} failed`);
-				const msg = addedCount > 0
-					? parts[0]! + (parts.length > 1 ? ` (${parts.slice(1).join(', ')})` : '')
-					: updatedCount > 0
-						? `✅ Colored ${updatedCount} prepared encounter token${updatedCount > 1 ? 's' : ''}` + (parts.length > 1 ? ` (${parts.filter((p) => !p.startsWith('colored ')).join(', ')})` : '')
-						: `ℹ️ All encounter tokens already on the map` + (parts.length > 0 ? ` (${parts.join(', ')})` : '');
-				new Notice(msg);
-				console.log(`[DnD-Map] Import complete: added=${addedCount}, colored=${updatedCount}, skipped=${skippedCount}, errors=${errorCount}`);
 			});
 
 			// Clear drawings button
@@ -15150,7 +14911,11 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			const unregisterMapController = plugin.mapController.register({
 				mapId: config.mapId || resourcePath,
 				config,
-				redrawAnnotations,
+				redrawAnnotations: () => {
+					redrawAnnotations();
+					refreshEncounterLink();
+					refreshVisionSelector();
+				},
 				saveToHistory,
 				syncPlayerView: () => (viewport as any)._syncPlayerView?.(),
 				save: () => plugin.saveMapAnnotations(config, el),

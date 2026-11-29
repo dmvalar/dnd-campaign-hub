@@ -2,6 +2,7 @@ import { App, Notice, TFile, TFolder } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { updateYamlFrontmatter } from "../utils/YamlFrontmatter";
 import { calculateActionEconomyModifiers, calculateXpDifficulty } from "./DifficultyMath";
+import { allocateCombatantIdentity } from "../combat/combatantColors";
 
 // Trap-related interfaces
 export interface TrapElement {
@@ -31,6 +32,8 @@ export interface TrapCountermeasure {
 export interface EncounterCreature {
   name: string;
   count: number;
+  /** Optional per-instance colors authored by encounter generators. */
+  colors?: string[];
   initiative?: number;
   initiativeCounts?: number[];
   fixedInitiative?: boolean;
@@ -1591,14 +1594,6 @@ export class EncounterBuilder {
     try {
       const pm = this.plugin.partyManager;
 
-      // Color names for duplicate creatures
-      const colors = [
-        "Red", "Blue", "Green", "Yellow", "Purple", "Orange",
-        "Pink", "Brown", "Black", "White", "Gray", "Cyan",
-        "Magenta", "Lime", "Teal", "Indigo", "Violet", "Gold",
-        "Silver", "Bronze"
-      ];
-
       // Get campaign party members if requested
       let partyCreatures: import("../party/PartyTypes").StoredEncounterCreature[] = [];
       if (this.includeParty) {
@@ -1606,24 +1601,20 @@ export class EncounterBuilder {
       }
 
       // Build creature data
+      const reservedIdentities: Array<{ name: string; display: string }> = [...partyCreatures];
       const creatures: import("../party/PartyTypes").StoredEncounterCreature[] = this.creatures.flatMap(c => {
         const instances: import("../party/PartyTypes").StoredEncounterCreature[] = [];
         for (let i = 0; i < c.count; i++) {
           const hp = c.hp ?? 1;
           const ac = c.ac || 10;
 
-          let creatureName = c.name;
-          let displayName = c.name;
-
-          if (c.count > 1 && this.useColorNames) {
-            const colorIndex = i % colors.length;
-            creatureName = `${c.name} (${colors[colorIndex]})`;
-            displayName = creatureName;
-          }
+          const repeated = this.creatures.filter(row => !row.isTrap && row.name.trim().toLowerCase() === c.name.trim().toLowerCase()).reduce((total, row) => total + row.count, 0) > 1;
+          const identity = c.isTrap ? { display: c.name } : allocateCombatantIdentity(c.name, reservedIdentities, this.useColorNames, repeated, c.colors?.[i]);
+          reservedIdentities.push({ name: c.name, display: identity.display });
 
           instances.push({
-            name: creatureName,
-            display: displayName,
+            name: c.name,
+            display: identity.display,
             initiative: c.fixedInitiative ? (c.initiative ?? 0) : 0,
             fixedInitiative: c.fixedInitiative === true,
             modifier: c.initBonus ?? 0,

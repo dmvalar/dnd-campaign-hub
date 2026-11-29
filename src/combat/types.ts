@@ -80,6 +80,12 @@ export interface Combatant {
   name: string;
   /** Display name shown in the tracker (may include color suffix). */
   display: string;
+  /** Assigned instance color; legacy saves may only encode it in display. */
+  colorName?: string;
+  borderColor?: string;
+  /** Explicit map/token identity, independent of mutable display names. */
+  mapId?: string;
+  mapInstanceId?: string;
   /** Rolled initiative score. */
   initiative: number;
   /** True when initiative is a fixed count instead of a roll. */
@@ -129,6 +135,10 @@ export interface CombatState {
   encounterName: string;
   /** Vault path to the encounter note (for map linking). */
   encounterPath?: string;
+  /** Active battle map explicitly linked to this combat. */
+  mapId?: string;
+  /** Preferred naming mode for additions; absent on legacy saved combats. */
+  useColorNames?: boolean;
   /** Ordered combatant list (sorted by initiative descending). */
   combatants: Combatant[];
   /** Current round number (1-based). */

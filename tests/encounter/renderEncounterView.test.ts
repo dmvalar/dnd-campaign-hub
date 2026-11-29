@@ -36,6 +36,21 @@ async function setup() {
 }
 
 describe("starting a saved encounter", () => {
+  it("preserves prepared encounter colors beyond the original short palette", async () => {
+    const f = await setup();
+    const file = f.addNote(encounterPath, [
+      "---", "type: encounter", "name: Prepared", "include_party: false",
+      "creatures:", "  - name: Goblin", "    count: 8", "    hp: 7",
+      "    colors: [Red, Blue, Green, Yellow, Purple, Orange, Pink, Cyan]", "---", "",
+    ].join("\n"));
+    const plugin = { app: f.app, partyManager: f.partyManager, combatTracker: f.tracker, openCombatTracker: f.openCombatTracker } as unknown as Parameters<typeof startEncounterFromFile>[0];
+    await startEncounterFromFile(plugin, file);
+    expect(f.tracker.getState()!.combatants.map(combatant => combatant.display)).toEqual([
+      "Goblin (Red)", "Goblin (Blue)", "Goblin (Green)", "Goblin (Yellow)",
+      "Goblin (Purple)", "Goblin (Orange)", "Goblin (Pink)", "Goblin (Cyan)",
+    ]);
+  });
+
   it("uses live wounded and zero-HP PC stats and syncs only current and temporary HP back", async () => {
     const f = await setup();
     const down = await f.addPc("Down", "hp: 18\nhp_max: 18\nthp: 7\nlevel: 2\nac: 11\ninit_bonus: -1\ntoken_id: old-down");

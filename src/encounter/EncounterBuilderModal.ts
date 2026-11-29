@@ -5,13 +5,14 @@ import { RenameCreatureModal } from "../utils/CreatureModals";
 import { MarkerDefinition, CreatureSize } from "../marker/MarkerTypes";
 import { PartySelector } from "../party/PartySelector";
 import { parseYamlFrontmatter, updateYamlFrontmatter } from "../utils/YamlFrontmatter";
+import { allocateCombatantIdentity } from "../combat/combatantColors";
 import {
   EncounterTrapNoteSaveError, ensureNotePathAvailable, isNoteMapping, pathForEditedNote, preserveNoteRowFields,
   saveEncounterTrapEdits, updateGeneratedNoteTitle, validateNoteName,
 } from "./EncounterTrapNote";
 
 const ENCOUNTER_CREATURE_FIELDS = [
-  "name", "count", "initiative", "initiative_counts", "initiativeCounts", "fixed_initiative", "fixedInitiative",
+  "name", "count", "colors", "initiative", "initiative_counts", "initiativeCounts", "fixed_initiative", "fixedInitiative",
   "hp", "hp_max", "thp", "token_id", "init_bonus", "ac", "cr", "source", "path", "is_trap", "isTrap", "trap_path", "trapPath", "is_friendly", "is_hidden",
 ];
 const ENCOUNTER_PARTY_MEMBER_FIELDS = [
@@ -203,6 +204,7 @@ export class EncounterBuilderModal extends Modal {
           this.creatures = cache.frontmatter.creatures.map((c: any) => ({
             name: c.name || "",
             count: c.count || 1,
+            colors: Array.isArray(c.colors) ? c.colors.filter((color: unknown): color is string => typeof color === "string") : undefined,
             initiative: c.initiative,
             initiativeCounts: Array.isArray(c.initiative_counts) ? c.initiative_counts : c.initiativeCounts,
             fixedInitiative: c.fixed_initiative === true || c.fixedInitiative === true,
@@ -1550,6 +1552,7 @@ creatures:`;
       frontmatter += `\n  - name: ${this.escapeYamlString(creature.name)}
     count: ${creature.count}`;
       if (creature.initiative !== undefined) frontmatter += `\n    initiative: ${creature.initiative}`;
+      if (creature.colors?.length) frontmatter += `\n    colors: ${JSON.stringify(creature.colors)}`;
       if (Array.isArray(creature.initiativeCounts) && creature.initiativeCounts.length > 0) {
         frontmatter += `\n    initiative_counts: [${creature.initiativeCounts.join(", ")}]`;
       }
@@ -1692,15 +1695,8 @@ _Add notes about tactics, environment, or special conditions here._
         }
       }
 
-      // Color names for duplicate creatures
-      const colors = [
-        "Red", "Blue", "Green", "Yellow", "Purple", "Orange", 
-        "Pink", "Brown", "Black", "White", "Gray", "Cyan", 
-        "Magenta", "Lime", "Teal", "Indigo", "Violet", "Gold", 
-        "Silver", "Bronze"
-      ];
-
       // Build creature data
+      const reservedIdentities: Array<{ name: string; display: string }> = [...creatures];
       const enemyCreatures: import("../party/PartyTypes").StoredEncounterCreature[] = this.creatures.flatMap(c => {
         const instances: import("../party/PartyTypes").StoredEncounterCreature[] = [];
         const fixedInitiatives = c.isTrap && Array.isArray(c.initiativeCounts) && c.initiativeCounts.length > 0
@@ -1716,10 +1712,11 @@ _Add notes about tactics, environment, or special conditions here._
           let displayName = c.name;
           if (fixedInitiative !== undefined) {
             displayName = fixedInitiatives.length > 1 ? `${c.name} (Initiative ${fixedInitiative})` : c.name;
-          } else if (c.count > 1 && this.useColorNames) {
-            const colorIndex = i % colors.length;
-            displayName = `${c.name} (${colors[colorIndex]})`;
+          } else {
+            const repeated = this.creatures.filter(row => !row.isTrap && row.name.trim().toLowerCase() === c.name.trim().toLowerCase()).reduce((total, row) => total + row.count, 0) > 1;
+            displayName = allocateCombatantIdentity(c.name, reservedIdentities, this.useColorNames, repeated, c.colors?.[i]).display;
           }
+          reservedIdentities.push({ name: c.name, display: displayName });
 
           const creature: import("../party/PartyTypes").StoredEncounterCreature = {
             name: c.name,

@@ -97,6 +97,188 @@ describe("combat/CombatTracker", () => {
     vi.restoreAllMocks();
   });
 
+  it("allocates colors across encounter rows and later single and multiple additions", async () => {
+    const { tracker } = createTracker();
+    await tracker.startFromEncounter("Goblin Patrol", [
+      { name: "Goblin", count: 1, colors: ["Red"], hp: 7 },
+      { name: "Goblin", count: 1, colors: ["Green"], hp: 7 },
+    ], [], true);
+    const original = tracker.getState()!.combatants.map(entry => ({ id: entry.id, display: entry.display }));
+    expect(original.map(entry => entry.display)).toEqual(["Goblin (Red)", "Goblin (Green)"]);
+    expect(await tracker.addCreaturesFromEncounter("Reinforcements", [{ name: "Goblin", count: 1, hp: 7 }], false)).toBe(1);
+    expect(await tracker.addCreaturesFromEncounter("More", [{ name: "Goblin", count: 1 }, { name: "Goblin", count: 2 }], true)).toBe(3);
+    const state = tracker.getState()!;
+    expect(state.combatants.map(entry => entry.display)).toEqual(["Goblin (Red)", "Goblin (Green)", "Goblin (Blue)", "Goblin (Yellow)", "Goblin (Purple)", "Goblin (Orange)"]);
+    expect(state.combatants.slice(0, 2).map(entry => ({ id: entry.id, display: entry.display }))).toEqual(original);
+  });
+
+  it("allocates against the latest tracker after overlapping asynchronous additions", async () => {
+    const { tracker } = createTracker();
+    await tracker.startFromEncounter("Patrol", [{ name: "Goblin", count: 2 }], [], true);
+    await Promise.all([
+      tracker.addCreaturesFromEncounter("Wave One", [{ name: "Goblin", count: 2 }], true),
+      tracker.addCreaturesFromEncounter("Wave Two", [{ name: "Goblin", count: 1 }], true),
+    ]);
+    const state = tracker.getState()!;
+    expect(new Set(state.combatants.map(entry => entry.display)).size).toBe(5);
+    expect(new Set(state.combatants.map(entry => entry.borderColor)).size).toBe(5);
+  });
+
+  it("does not append asynchronous additions after ending or replacing the combat", async () => {
+    const { tracker } = createTracker();
+    await tracker.startFromEncounter("Patrol", [{ name: "Goblin", count: 2 }], [], true);
+    let release!: (modifier: number | null) => void;
+    vi.spyOn(tracker as any, "readDexModifier").mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    const adding = tracker.addCreaturesFromEncounter("Late", [{ name: "Goblin", count: 1, path: "Goblin.md" }], true);
+    tracker.endCombat();
+    await tracker.startFromEncounter("New Combat", [{ name: "Wolf", count: 1 }], [], true);
+    release(0);
+    expect(await adding).toBe(0);
+    expect(tracker.getState()!.combatants.map(entry => entry.name)).toEqual(["Wolf"]);
+  });
+
+  it("keeps direct additions uniquely colored and preserves assigned identity through undo and resume", async () => {
+    const { tracker } = createTracker();
+    await tracker.startFromEncounter("Patrol", [{ name: "Goblin", count: 2 }], [], true);
+    const base = tracker.getState()!.combatants[0]!;
+    const added = tracker.addCombatant({ ...base, id: "extra", display: "Goblin" });
+    expect(added).toMatchObject({ display: "Goblin (Green)", colorName: "Green", borderColor: "#00cc44" });
+    expect(tracker.addCombatant({ ...base, id: "extra" })).toBeNull();
+    expect(tracker.linkCombatantToMap("extra", "map-one", "token-instance")).toBe(true);
+    expect(await tracker.saveCombat()).toBe(true);
+    const identity = tracker.getCombatIdentity();
+    expect(tracker.resumeCombat("Patrol")).toBe(true);
+    expect(tracker.getCombatIdentity()).not.toBe(identity);
+    expect(tracker.getState()!.combatants.find(entry => entry.id === "extra")).toMatchObject({
+      display: "Goblin (Green)", borderColor: "#00cc44", mapId: "map-one", mapInstanceId: "token-instance",
+    });
+    const next = tracker.addCombatant({ ...base, id: "next", display: "Goblin" });
+    expect(next?.display).toBe("Goblin (Yellow)");
+    expect(tracker.undoLastAction()).toBe(true);
+    expect(tracker.getState()!.combatants.some(entry => entry.id === "next")).toBe(false);
+    expect(tracker.addCombatant({ ...base, id: "again", display: "Goblin" })?.display).toBe("Goblin (Yellow)");
+  });
+
+  it("prevents one token instance being linked to multiple combatants or a different bound map", async () => {
+    const { tracker } = createTracker();
+    const [first, second] = await seedCombat(tracker, [{ name: "Goblin", count: 2 }]);
+    const identity = tracker.getCombatIdentity();
+    expect(tracker.linkCombatantToMap(first!, "map-one", "token-one")).toBe(true);
+    expect(tracker.linkCombatantToMap(second!, "map-one", "token-one")).toBe(false);
+    expect(tracker.bindMap("map-two")).toBe(false);
+    expect(tracker.linkCombatantToMap(second!, "map-two", "token-two")).toBe(false);
+    expect(tracker.undoLastAction()).toBe(true);
+    expect(tracker.getState()!.mapId).toBeUndefined();
+    expect(tracker.getCombatIdentity()).toBe(identity);
+  });
+
+  it("adds a mapped creature atomically and supports explicit rebind/unlink with undo", async () => {
+    const { tracker } = createTracker();
+    await tracker.startFromEncounter("Patrol", [{ name: "Goblin", count: 1 }], [], true);
+    const base = tracker.getState()!.combatants[0]!;
+    const added = tracker.addCombatant({ ...base, id: "mapped", mapId: "map-one", mapInstanceId: "instance-one" }, { forceColor: true });
+    expect(added).toMatchObject({ mapId: "map-one", mapInstanceId: "instance-one", display: "Goblin (Red)" });
+    expect(tracker.getState()!.mapId).toBe("map-one");
+    expect(tracker.getRecentActions()).toHaveLength(1);
+    expect(tracker.addCombatant({ ...base, id: "duplicate", mapId: "map-one", mapInstanceId: "instance-one" })).toBeNull();
+    expect(tracker.addCombatant({ ...base, id: "wrong-map", mapId: "map-two", mapInstanceId: "instance-two" })).toBeNull();
+    expect(tracker.undoLastAction()).toBe(true);
+    expect(tracker.getState()!.mapId).toBeUndefined();
+    expect(tracker.getState()!.combatants).toHaveLength(1);
+    tracker.addCombatant({ ...base, id: "mapped", mapId: "map-one", mapInstanceId: "instance-one" });
+    expect(tracker.bindMap("map-two", true)).toBe(true);
+    expect(tracker.getState()!.combatants.find(entry => entry.id === "mapped")?.mapId).toBeUndefined();
+    expect(tracker.undoLastAction()).toBe(true);
+    expect(tracker.getState()!.mapId).toBe("map-one");
+    expect(tracker.getState()!.combatants.find(entry => entry.id === "mapped")?.mapInstanceId).toBe("instance-one");
+    expect(tracker.unbindMap("map-two")).toBe(false);
+    expect(tracker.unbindMap("map-one")).toBe(true);
+    expect(tracker.getState()!.mapId).toBeUndefined();
+    expect(tracker.undoLastAction()).toBe(true);
+    expect(tracker.getState()!.combatants.find(entry => entry.id === "mapped")?.mapInstanceId).toBe("instance-one");
+  });
+
+  it("reserves imported token colors while retaining numeric labels", async () => {
+    const { tracker } = createTracker();
+    const [first, second] = await seedCombat(tracker, [{ name: "Goblin", count: 2 }]);
+    expect(tracker.linkCombatantToMap(first!, "map", "one", "#ff0000")).toBe(true);
+    expect(tracker.linkCombatantToMap(second!, "map", "two", "#ff0000")).toBe(true);
+    const before = tracker.getState()!.combatants;
+    expect(before.map(entry => entry.display)).toEqual(["Goblin 1", "Goblin 2"]);
+    expect(before.map(entry => entry.borderColor)).toEqual(["#ff0000", "#3399ff"]);
+    const added = tracker.addCombatant({ ...before[0]!, id: "third", mapInstanceId: "three", colorName: undefined, borderColor: undefined }, { forceColor: true });
+    expect(added).toMatchObject({ display: "Goblin (Green)", borderColor: "#00cc44" });
+    expect(tracker.linkCombatantToMap(first!, "map", "one", "#ffcc00")).toBe(true);
+    expect(tracker.getState()!.combatants.find(entry => entry.id === first)?.borderColor).toBe("#ff0000");
+  });
+
+  it("rolls reinforcements against the current combat after asynchronous stat reads", async () => {
+    const { tracker } = createTracker();
+    await seedCombat(tracker, [{ name: "Goblin", count: 1 }]);
+    let finish!: (modifier: number) => void;
+    vi.spyOn(tracker as any, "readDexModifier").mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const adding = tracker.addCreaturesFromEncounter("Reinforcements", [{ name: "Wolf", count: 1, path: "Wolf.md" }], true);
+    vi.spyOn(tracker as any, "rollD20").mockReturnValue(12);
+    tracker.rollAllInitiative();
+    finish(3);
+    await adding;
+    expect(tracker.getState()!.combatants.find(entry => entry.name === "Wolf")?.initiative).toBe(15);
+  });
+
+  it("finishes saving the captured combat if the active encounter ends during persistence", async () => {
+    const { tracker, plugin } = createTracker();
+    await seedCombat(tracker, [{ name: "Goblin", count: 1 }]);
+    let finish!: () => void;
+    plugin.saveSettings.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const saving = tracker.saveCombat();
+    tracker.endCombat();
+    finish();
+    expect(await saving).toBe(true);
+    expect(plugin.settings.combatStates["Test Encounter"].combatants[0].name).toBe("Goblin");
+    expect(tracker.getState()).toBeNull();
+  });
+
+  it("honors incoming color naming without rolling initiative for dynamic traps", async () => {
+    const { tracker } = createTracker();
+    await seedCombat(tracker, [{ name: "Goblin", count: 1 }]);
+    tracker.rollAllInitiative();
+    vi.spyOn(tracker as any, "rollD20").mockReturnValue(16);
+    await tracker.addCreaturesFromEncounter("Reinforcements", [
+      { name: "Wolf", count: 2 }, { name: "Poison Gas", count: 1, isTrap: true },
+    ], true);
+    const state = tracker.getState()!;
+    expect(state.combatants.filter(entry => entry.name === "Wolf").map(entry => entry.display)).toEqual(["Wolf (Red)", "Wolf (Blue)"]);
+    expect(state.combatants.find(entry => entry.trap)?.initiative).toBe(0);
+  });
+
+  it("reports superseded encounter startups without replacing the current combat", async () => {
+    const { tracker } = createTracker();
+    let finish!: (modifier: number) => void;
+    vi.spyOn(tracker as any, "readDexModifier").mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const loading = tracker.startFromEncounter("Slow", [{ name: "Goblin", count: 1, path: "Goblin.md" }], [], true, "Slow.md");
+    expect(await tracker.startFromEncounter("Current", [], [], true, "Current.md")).toBe(true);
+    finish(0);
+    expect(await loading).toBe(false);
+    expect(tracker.getState()!.encounterPath).toBe("Current.md");
+  });
+
+  it("keeps legacy colors reserved after linking and renaming resumed combatants", async () => {
+    const { tracker, plugin } = createTracker();
+    await tracker.startFromEncounter("Legacy", [{ name: "Goblin", count: 1, colors: ["Red"] }, { name: "Goblin", count: 1, colors: ["Green"] }], [], true);
+    await tracker.saveCombat();
+    for (const combatant of plugin.settings.combatStates.Legacy.combatants) {
+      delete combatant.colorName;
+      delete combatant.borderColor;
+    }
+    tracker.resumeCombat("Legacy");
+    const first = tracker.getState()!.combatants[0]!;
+    expect(tracker.linkCombatantToMap(first.id, "map", "red", "#ffcc00")).toBe(true);
+    tracker.updateCombatant(first.id, { display: "Goblin Captain" });
+    expect(tracker.getState()!.combatants[0]).toMatchObject({ display: "Goblin Captain", colorName: "Red", borderColor: "#ff0000" });
+    await tracker.addCreaturesFromEncounter("Reinforcements", [{ name: "Goblin", count: 1 }], true);
+    expect(tracker.getState()!.combatants.at(-1)?.display).toBe("Goblin (Blue)");
+  });
+
   it("applies temp HP before reducing current HP", async () => {
     const { tracker } = createTracker();
     const [id] = await seedCombat(tracker, [{ name: "Goblin", count: 1, hp: 10, ac: 13, path: "[SRD]" }]);
