@@ -116,6 +116,8 @@ import { PDFFileSuggest, PDFBrowserModal } from './utils/PDFBrowser';
 import { EncounterBuilderModal } from './encounter/EncounterBuilderModal';
 import { EncounterBuilder } from './encounter/EncounterBuilder';
 import { CombatTracker } from './combat/CombatTracker';
+import { allocateCombatantIdentity } from './combat/combatantColors';
+import { findCombatantMapToken } from './utils/combatTokenMatching';
 import { CombatTrackerView, EndCombatSummaryModal } from './combat/CombatTrackerView';
 import { PartyManager } from './party/PartyManager';
 import { PartyManagerModal } from './party/PartyManagerModal';
@@ -2938,39 +2940,41 @@ export default class DndCampaignHubPlugin extends Plugin {
 			}
 
 			// Convert creatures to StoredEncounterCreature format
-			const colors = ['Red', 'Blue', 'Green', 'Yellow', 'Purple', 'Orange', 'Pink', 'Brown'];
-			
 			const enemyCreatures: import("./party/PartyTypes").StoredEncounterCreature[] = [];
+			const totals = new Map<string, number>();
+			for (const creature of creatures) {
+				const key = String(creature.name).trim().toLowerCase();
+				totals.set(key, (totals.get(key) ?? 0) + (creature.count ?? 1));
+			}
 			for (const c of creatures) {
 				const count = c.count || 1;
 				const fixedInitiatives = c.is_trap && Array.isArray(c.initiative_counts) && c.initiative_counts.length > 0
 					? c.initiative_counts
-					: (c.fixed_initiative && c.initiative ? [c.initiative] : []);
+					: (c.fixed_initiative && c.initiative !== undefined ? [c.initiative] : []);
 				const instanceCount = fixedInitiatives.length > 0 ? fixedInitiatives.length : count;
 
 				for (let i = 0; i < instanceCount; i++) {
-					let creatureName = c.name;
 					let displayName = c.name;
 					const fixedInitiative = fixedInitiatives[i];
 
-					if (fixedInitiative) {
+					if (fixedInitiative !== undefined) {
 						displayName = fixedInitiatives.length > 1 ? `${c.name} (Initiative ${fixedInitiative})` : c.name;
-					} else if (count > 1 && useColorNames) {
-						const colorIndex = i % colors.length;
-						creatureName = `${c.name} (${colors[colorIndex]})`;
-						displayName = creatureName;
+					} else {
+						displayName = allocateCombatantIdentity(c.name, [...partyCreatures, ...enemyCreatures], useColorNames,
+							(totals.get(String(c.name).trim().toLowerCase()) ?? 1) > 1,
+							Array.isArray(c.colors) && typeof c.colors[i] === "string" ? c.colors[i] : undefined).display;
 					}
 
 					enemyCreatures.push({
-						name: creatureName,
+						name: c.name,
 						display: displayName,
-						initiative: fixedInitiative || 0,
-						fixedInitiative: !!fixedInitiative,
-						modifier: fixedInitiative || 0,
-						hp: c.hp || 1,
-						maxHP: c.hp || 1,
-						currentHP: c.hp || 1,
-						tempHP: 0,
+						initiative: fixedInitiative ?? 0,
+						fixedInitiative: fixedInitiative !== undefined,
+						modifier: c.init_bonus ?? 0,
+						hp: c.hp_max ?? c.hp ?? 1,
+						maxHP: c.hp_max ?? c.hp ?? 1,
+						currentHP: c.hp ?? c.hp_max ?? 1,
+						tempHP: c.thp ?? 0,
 						cr: c.cr || undefined,
 						ac: c.ac || 10,
 						currentAC: c.ac || 10,
@@ -2981,6 +2985,7 @@ export default class DndCampaignHubPlugin extends Plugin {
 						trap: c.is_trap === true,
 						player: false,
 						notePath: c.path || undefined,
+						tokenId: c.token_id,
 						statuses: [],
 					});
 				}
@@ -3551,20 +3556,27 @@ export default class DndCampaignHubPlugin extends Plugin {
 	private registerCombatAutoPan(): void {
 		let prevTurnIndex = -1;
 		let prevRound = -1;
+		let prevCombatantId: string | undefined;
+		let prevCombatIdentity = -1;
 
 		const unsubscribe = this.combatTracker.onChange((state) => {
 			if (!this.settings.combatAutoPan) return;
 			if (!state || !state.started) {
 				prevTurnIndex = -1;
 				prevRound = -1;
+				prevCombatantId = undefined;
 				return;
 			}
 			// Only act when the turn actually changed
-			if (state.turnIndex === prevTurnIndex && state.round === prevRound) return;
+			const combatant = state.combatants[state.turnIndex];
+			const combatIdentity = this.combatTracker.getCombatIdentity();
+			if (state.turnIndex === prevTurnIndex && state.round === prevRound
+				&& combatant?.id === prevCombatantId && combatIdentity === prevCombatIdentity) return;
 			prevTurnIndex = state.turnIndex;
 			prevRound = state.round;
+			prevCombatantId = combatant?.id;
+			prevCombatIdentity = combatIdentity;
 
-			const combatant = state.combatants[state.turnIndex];
 			if (!combatant) return;
 
 			// Smooth-pan all live projections (battle & free) to the active combatant's token.
@@ -3575,44 +3587,29 @@ export default class DndCampaignHubPlugin extends Plugin {
 				const view = proj.leaf.view as PlayerMapView;
 				const mapCfg = view.getMapConfig?.();
 				if (!mapCfg?.markers) continue;
+				const mapId = view.getMapId();
+				if (state.mapId && state.mapId !== mapId) continue;
+				if (mapCfg.linkedEncounter && mapCfg.linkedEncounter !== state.encounterPath) continue;
 
 				// Filter to vision-eligible markers (same criteria as the View-as list)
 				const visionMarkers = (mapCfg.markers as any[]).filter((m: any) => {
+					if (m.tokenGroup?.members?.length) return !!m.visibleToPlayers;
 					const def = m.markerId ? this.markerLibrary.getMarker(m.markerId) : null;
 					if (!def) return false;
 					return def.type === 'player' || m.visibleToPlayers;
 				});
 
-				let marker: any = null;
-
-				// 1. Direct tokenId match
-				if (combatant.tokenId) {
-					marker = visionMarkers.find((m: any) => m.markerId === combatant.tokenId);
-				}
-
-				// 2. Vault note token_id fallback
-				if (!marker && combatant.notePath) {
+				let noteTokenId: string | undefined;
+				if (!combatant.tokenId && combatant.notePath) {
 					const noteFile = this.app.vault.getAbstractFileByPath(combatant.notePath);
 					if (noteFile && (noteFile as any).extension) {
 						const noteCache = this.app.metadataCache.getFileCache(noteFile as any);
-						const noteTokenId = noteCache?.frontmatter?.token_id;
-						if (noteTokenId) {
-							marker = visionMarkers.find((m: any) => m.markerId === noteTokenId);
-						}
+						noteTokenId = noteCache?.frontmatter?.token_id;
 					}
 				}
 
-				// 3. Name-based fallback
-				if (!marker) {
-					marker = visionMarkers.find((m: any) => {
-						const def = m.markerId ? this.markerLibrary.getMarker(m.markerId) : null;
-						if (!def) return false;
-						const mn = def.name.toLowerCase();
-						const dn = (combatant.display || '').toLowerCase();
-						const bn = (combatant.name || '').toLowerCase();
-						return dn === mn || bn === mn || dn.startsWith(mn);
-					});
-				}
+				const marker = findCombatantMapToken(combatant, mapId, visionMarkers,
+					id => this.markerLibrary.getMarker(id), state.encounterPath, noteTokenId);
 
 				if (marker?.position) {
 					view.smoothPanToImageCoords(marker.position.x, marker.position.y);

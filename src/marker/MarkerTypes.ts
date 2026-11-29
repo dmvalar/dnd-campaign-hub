@@ -73,6 +73,8 @@ export interface MarkerDefinition {
 	truesight?: number;
 	// Campaign name for disambiguating same-name tokens across campaigns
 	campaign?: string;
+	/** Source when generated for a combatant whose note does not define a token. */
+	combatNotePath?: string;
 	createdAt: number;
 	updatedAt: number;
 }
@@ -99,6 +101,14 @@ export interface MarkerReference {
 		y: number;
 	};
 	placedAt: number;
+	/** Per-instance combat identity and color; never change the shared marker definition. */
+	borderColor?: string;
+	combatantId?: string;
+	combatEncounterPath?: string;
+	darkvision?: number;
+	blindsight?: number;
+	tremorsense?: number;
+	truesight?: number;
 	layer?: Layer; // Which layer this marker belongs to (defaults to 'Player')
 	elevation?: TokenElevation; // Elevation data for flight/burrowing
 	tunnelState?: TunnelState; // Tunnel traversal state (when token is in a tunnel)

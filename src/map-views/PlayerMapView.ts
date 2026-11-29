@@ -495,6 +495,7 @@ export class PlayerMapView extends ItemView {
     n(markers.length);
     for (let i = 0; i < markers.length; i++) {
       const m = markers[i];
+      s(m.id || ''); s(m.markerId || ''); s(m.borderColor || '');
       n(m.position?.x || 0); n(m.position?.y || 0);
       n(m.darkvision || 0);
       n(m.truesight || 0);
@@ -503,6 +504,7 @@ export class PlayerMapView extends ItemView {
         const members: any[] = m.tokenGroup.members || [];
         for (let j = 0; j < members.length; j++) {
           const member = members[j];
+          s(member.id || ''); s(member.borderColor || '');
           n(member.position?.x || 0); n(member.position?.y || 0);
           n(member.tokenGroupOffset?.x || 0); n(member.tokenGroupOffset?.y || 0);
           n(member.darkvision || 0); n(member.truesight || 0);

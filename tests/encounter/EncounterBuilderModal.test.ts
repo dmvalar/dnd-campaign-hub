@@ -77,6 +77,20 @@ afterEach(() => {
 });
 
 describe("EncounterBuilderModal note save", () => {
+  it("keeps authored colors through editing and allocates unique stored colors across duplicate rows", async () => {
+    const f = await setup(true, original.replace("    count: 1", "    count: 2\n    colors: [Red, Green]"));
+    f.modal.useColorNames = true;
+    f.modal.creatures.push({ name: "Goblin", count: 2, path: "z_Beastiarity/Goblin.md", source: "vault" });
+    await f.modal.saveEncounter();
+    const note = parseYamlFrontmatter(f.read(f.file));
+    expect((note.frontmatter.creatures as Array<{ colors?: string[] }>)[0]?.colors).toEqual(["Red", "Green"]);
+    const saved = f.partyManager.saveEncounter.mock.calls[0]![1];
+    expect(saved.creatures.map((entry: { display: string }) => entry.display)).toEqual([
+      "Goblin (Red)", "Goblin (Green)", "Goblin (Blue)", "Goblin (Yellow)",
+    ]);
+    expect(saved.creatures.every((entry: { name: string }) => entry.name === "Goblin")).toBe(true);
+  });
+
   it("round-trips agent-authored zero HP, maximum/temp HP, image token and fixed initiative for every creature instance", async () => {
     const f=await setup(true,original.replace("    count: 1", "    count: 2\n    hp: 0\n    hp_max: 22\n    thp: 5\n    token_id: image-token\n    init_bonus: 3\n    initiative: 0\n    fixed_initiative: true"));
     await f.modal.saveEncounter();

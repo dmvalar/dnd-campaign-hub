@@ -3,6 +3,7 @@ import { isMap, isScalar, parseDocument, visit } from "yaml";
 import type DndCampaignHubPlugin from "../main";
 import type { Combatant, CombatState, CombatListener, StatusEffect, DeathSaveState, SyncPreviewEntry, CombatRunActorRef, CombatRunEventType, CombatRunEvent, CombatUndoKind, CombatUndoSummary } from "./types";
 import type { EncounterCreature } from "../encounter/EncounterBuilder";
+import { allocateCombatantIdentity, COMBATANT_COLORS, getCombatantBorderColor } from "./combatantColors";
 
 /**
  * Core combat engine. Manages combatants, initiative order, rounds,
@@ -14,6 +15,8 @@ export class CombatTracker {
   private listeners = new Set<CombatListener>();
   private undoStack: Array<CombatUndoSummary & { before: CombatState; beforeSortAscending: boolean }> = [];
   private readonly maxUndoEntries = 25;
+  private combatIdentity = 0;
+  private initializationId = 0;
 
   constructor(private app: App, public readonly plugin: DndCampaignHubPlugin) {}
 
@@ -104,6 +107,12 @@ export class CombatTracker {
   isActive(): boolean {
     return this.state !== null;
   }
+
+  /** Invalidates pending map confirmations when combat is replaced, resumed or ended. */
+  getCombatIdentity(): number { return this.combatIdentity; }
+
+  /** Also changes while an encounter startup is pending, before its state is installed. */
+  getCombatInitializationId(): number { return this.initializationId; }
 
   getCurrentCombatant(): Combatant | null {
     if (!this.state || !this.state.started) return null;
@@ -401,9 +410,8 @@ export class CombatTracker {
     partyMembers: Array<{ name: string; level: number; hp: number; maxHp?: number; ac: number; notePath?: string; tokenId?: string; initBonus?: number; thp?: number }>,
     useColorNames: boolean,
     encounterPath?: string,
-  ): Promise<void> {
-    this.clearUndoHistory();
-    this.sortAscending = false;
+  ): Promise<boolean> {
+    const initialization = ++this.initializationId;
     const combatants: Combatant[] = [];
 
     // ── Party members ──
@@ -430,11 +438,18 @@ export class CombatTracker {
       });
     }
 
-    combatants.push(...await this.buildCreatureCombatants(creatures, useColorNames, false));
+    const additions = await this.buildCreatureCombatants(creatures, false);
+    if (initialization !== this.initializationId) return false;
+    this.assignCreatureIdentities(additions, combatants, useColorNames);
+    combatants.push(...additions);
+    this.clearUndoHistory();
+    this.sortAscending = false;
 
+    this.combatIdentity++;
     this.state = {
       encounterName,
       encounterPath,
+      useColorNames,
       combatants,
       round: 0,
       turnIndex: 0,
@@ -449,6 +464,7 @@ export class CombatTracker {
 
     this.emit();
     new Notice(`⚔️ Combat ready: ${combatants.length} combatants. Roll initiative!`);
+    return true;
   }
 
   async addCreaturesFromEncounter(
@@ -461,8 +477,18 @@ export class CombatTracker {
       return 0;
     }
 
-    const additions = await this.buildCreatureCombatants(creatures, useColorNames, this.state.started);
+    const state = this.state;
+    const identity = this.combatIdentity;
+    const additions = await this.buildCreatureCombatants(creatures, false);
+    // Stats reads can outlive a switch/resume/undo. Never append to a different state.
+    if (this.state !== state || identity !== this.combatIdentity) return 0;
     if (additions.length === 0) return 0;
+    if (state.started) {
+      for (const combatant of additions) {
+        if (!combatant.fixedInitiative && !combatant.trap) combatant.initiative = this.rollD20() + combatant.modifier;
+      }
+    }
+    this.assignCreatureIdentities(additions, state.combatants, state.useColorNames === true || useColorNames);
 
     const undo = this.createUndo(`Added ${additions.length} participant${additions.length !== 1 ? "s" : ""}`, "combatant", this.turnContextDetail());
     this.state.combatants.push(...additions);
@@ -475,16 +501,9 @@ export class CombatTracker {
 
   private async buildCreatureCombatants(
     creatures: EncounterCreature[],
-    useColorNames: boolean,
     rollInitiative: boolean,
   ): Promise<Combatant[]> {
     const combatants: Combatant[] = [];
-    const colors = [
-      "Red", "Blue", "Green", "Yellow", "Purple", "Orange",
-      "Pink", "Brown", "Black", "White", "Gray", "Cyan",
-      "Magenta", "Lime", "Teal", "Indigo", "Violet", "Gold",
-      "Silver", "Bronze",
-    ];
 
     for (const ec of creatures) {
       if (ec.isTrap) {
@@ -494,13 +513,6 @@ export class CombatTracker {
       }
 
       for (let i = 0; i < ec.count; i++) {
-        let display = ec.name;
-        if (ec.count > 1 && useColorNames) {
-          display = `${ec.name} (${colors[i % colors.length]})`;
-        } else if (ec.count > 1) {
-          display = `${ec.name} ${i + 1}`;
-        }
-
         // Try to read modifier from vault note
         let modifier = ec.initBonus ?? 0;
         if (ec.path && ec.path !== "[SRD]") {
@@ -521,7 +533,8 @@ export class CombatTracker {
         combatants.push({
           id: this.generateId(),
           name: ec.name,
-          display,
+          display: ec.name,
+          colorName: ec.colors?.[i],
           initiative: ec.fixedInitiative ? (ec.initiative ?? 0) : rollInitiative ? this.rollD20() + modifier : 0,
           fixedInitiative: ec.fixedInitiative ?? false,
           modifier,
@@ -542,6 +555,17 @@ export class CombatTracker {
     }
 
     return combatants;
+  }
+
+  private assignCreatureIdentities(additions: Combatant[], existing: readonly Combatant[], useColorNames: boolean): void {
+    const reserved = [...existing];
+    for (const combatant of additions) {
+      if (!combatant.trap && !combatant.player) {
+        const repeated = additions.filter(other => !other.trap && other.name.trim().toLowerCase() === combatant.name.trim().toLowerCase()).length > 1;
+        Object.assign(combatant, allocateCombatantIdentity(combatant.name, reserved, useColorNames, repeated, combatant.colorName));
+      }
+      reserved.push(combatant);
+    }
   }
 
   /** Check whether the Party Manager is configured to auto-roll initiative for PCs.
@@ -689,6 +713,8 @@ export class CombatTracker {
 
   /** End combat entirely. */
   endCombat(): void {
+    this.initializationId++;
+    this.combatIdentity++;
     if (this.state) {
       const stats = this.ensureRunStats();
       if (stats) stats.endedAt = new Date().toISOString();
@@ -1021,13 +1047,85 @@ export class CombatTracker {
   /* ────────────────── Combatant Management ────────────────── */
 
   /** Add a combatant mid-combat. */
-  addCombatant(combatant: Combatant): void {
-    if (!this.state) return;
-    const undo = this.createUndo(`Added ${combatant.display}`, "combatant", this.turnContextDetail());
-    this.state.combatants.push(combatant);
+  addCombatant(combatant: Combatant, options: { useColorNames?: boolean; forceColor?: boolean; forceLabel?: boolean } = {}): Combatant | null {
+    if (!this.state || this.state.combatants.some(entry => entry.id === combatant.id)) return null;
+    if (!!combatant.mapId !== !!combatant.mapInstanceId) return null;
+    if (combatant.mapId && ((this.state.mapId && this.state.mapId !== combatant.mapId)
+      || this.state.combatants.some(entry => entry.mapId === combatant.mapId && entry.mapInstanceId === combatant.mapInstanceId))) return null;
+    const added = { ...combatant, statuses: [...combatant.statuses] };
+    if (!added.trap && !added.player) {
+      const preferred = added.colorName ?? (getCombatantBorderColor(added) ? added.display.match(/\(([^()]+)\)\s*$/)?.[1] : undefined);
+      Object.assign(added, allocateCombatantIdentity(added.name, this.state.combatants,
+        options.forceColor || (options.useColorNames ?? this.state.useColorNames ?? true),
+        options.forceColor || options.forceLabel, preferred));
+    }
+    const undo = this.createUndo(`Added ${added.display}`, "combatant", this.turnContextDetail());
+    if (added.mapId) this.state.mapId = added.mapId;
+    if (options.useColorNames !== undefined) this.state.useColorNames = options.useColorNames;
+    this.state.combatants.push(added);
     this.sortByInitiative();
     this.pushUndo(undo);
     this.emit();
+    return { ...added, statuses: [...added.statuses] };
+  }
+
+  /** Bind this combat to one map; replacing an existing map requires an explicit workflow. */
+  bindMap(mapId: string, replaceExisting = false): boolean {
+    if (!this.state || !mapId || (!replaceExisting && this.state.mapId && this.state.mapId !== mapId)) return false;
+    if (this.state.mapId === mapId) return true;
+    const undo = this.createUndo("Linked battle map", "state", this.turnContextDetail());
+    this.state.mapId = mapId;
+    for (const combatant of this.state.combatants) {
+      if (combatant.mapId !== mapId) {
+        delete combatant.mapId;
+        delete combatant.mapInstanceId;
+      }
+    }
+    this.pushUndo(undo);
+    this.emit();
+    return true;
+  }
+
+  /** Explicit unlink only affects the currently bound map. */
+  unbindMap(mapId: string): boolean {
+    if (!this.state || this.state.mapId !== mapId) return false;
+    const undo = this.createUndo("Unlinked battle map", "state", this.turnContextDetail());
+    delete this.state.mapId;
+    for (const combatant of this.state.combatants) {
+      if (combatant.mapId === mapId) {
+        delete combatant.mapId;
+        delete combatant.mapInstanceId;
+      }
+    }
+    this.pushUndo(undo);
+    this.emit();
+    return true;
+  }
+
+  /** Link exact token identity rather than guessing from a display label. */
+  linkCombatantToMap(combatantId: string, mapId: string, mapInstanceId: string, borderColor?: string): boolean {
+    const combatant = this.findCombatant(combatantId);
+    if (!this.state || !combatant || !mapId || !mapInstanceId || (this.state.mapId && this.state.mapId !== mapId)) return false;
+    if (this.state.combatants.some(other => other.id !== combatantId && other.mapId === mapId && other.mapInstanceId === mapInstanceId)) return false;
+    const existingColor = getCombatantBorderColor(combatant);
+    const assignedColor = existingColor
+      ? { borderColor: existingColor, colorName: combatant.colorName ?? COMBATANT_COLORS.find(color => color.hex === existingColor)?.name ?? existingColor }
+      : borderColor && getCombatantBorderColor({ borderColor })
+        ? allocateCombatantIdentity(combatant.name, this.state.combatants.filter(other => other.id !== combatantId), true, true, borderColor)
+        : undefined;
+    const needsColor = assignedColor && (combatant.borderColor !== assignedColor.borderColor || combatant.colorName !== assignedColor.colorName);
+    if (combatant.mapId === mapId && combatant.mapInstanceId === mapInstanceId && this.state.mapId === mapId && !needsColor) return true;
+    const undo = this.createUndo(`Linked ${combatant.display} to map token`, "state", this.turnContextDetail());
+    this.state.mapId = mapId;
+    combatant.mapId = mapId;
+    combatant.mapInstanceId = mapInstanceId;
+    if (assignedColor) {
+      combatant.colorName = assignedColor.colorName;
+      combatant.borderColor = assignedColor.borderColor;
+    }
+    this.pushUndo(undo);
+    this.emit();
+    return true;
   }
 
   /** Remove a combatant from combat. */
@@ -1070,6 +1168,11 @@ export class CombatTracker {
     if (updates.hidden !== undefined && updates.hidden !== c.hidden) changes.push("visibility");
     if (changes.length === 0) return;
     const undo = this.createUndo(`Updated ${c.display}`, "state", changes.join(", "));
+    const existingColor = getCombatantBorderColor(c);
+    if (updates.display !== undefined && existingColor) {
+      c.borderColor = existingColor;
+      c.colorName ??= COMBATANT_COLORS.find(color => color.hex === existingColor)?.name ?? existingColor;
+    }
     if (updates.display !== undefined) c.display = updates.display;
     if (updates.modifier !== undefined) c.modifier = updates.modifier;
     if (updates.friendly !== undefined) c.friendly = updates.friendly;
@@ -1189,24 +1292,27 @@ export class CombatTracker {
 
   /** Persist current combat state to plugin settings. */
   async saveCombat(): Promise<boolean> {
-    if (!this.state) {
+    const state = this.state;
+    if (!state) {
       new Notice("No active combat to save");
       return false;
     }
-    this.state.savedAt = new Date().toISOString();
+    state.savedAt = new Date().toISOString();
 
     if (!this.plugin.settings.combatStates) {
       this.plugin.settings.combatStates = {};
     }
     // Serialize to a clean JSON-safe copy
-    this.plugin.settings.combatStates[this.state.encounterName] = JSON.parse(JSON.stringify(this.state));
+    this.plugin.settings.combatStates[state.encounterName] = JSON.parse(JSON.stringify(state));
     await this.plugin.saveSettings();
 
-    const statusCount = this.state.combatants.reduce((n, c) => n + c.statuses.length, 0);
-    new Notice(
-      `💾 Combat saved! Round ${this.state.round}, ${this.state.combatants.length} combatants ` +
-      `(${statusCount} status effect${statusCount !== 1 ? "s" : ""} preserved)`,
-    );
+    if (this.state === state) {
+      const statusCount = state.combatants.reduce((n, c) => n + c.statuses.length, 0);
+      new Notice(
+        `💾 Combat saved! Round ${state.round}, ${state.combatants.length} combatants ` +
+        `(${statusCount} status effect${statusCount !== 1 ? "s" : ""} preserved)`,
+      );
+    }
     return true;
   }
 
@@ -1218,6 +1324,8 @@ export class CombatTracker {
       return false;
     }
     // Deep-clone so edits don't mutate the stored copy
+    this.initializationId++;
+    this.combatIdentity++;
     this.state = JSON.parse(JSON.stringify(saved));
     this.clearUndoHistory();
     this.sortAscending = false;
