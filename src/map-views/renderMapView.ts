@@ -9552,6 +9552,28 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 
       // Helper: get axis-aligned bounding box size of a rotated rect (image-space)
       // Used to compute scale that fits the rotated rectangle into the player viewport
+			const isLightsView = () => config.activeLayer === 'Background' && backgroundEditView === 'lights';
+
+			const findMapLight = (point: MapPoint): number => {
+				for (let index = config.lightSources.length - 1; index >= 0; index--) {
+					const light = config.lightSources[index];
+					const distance = light.type === 'walllight' && light.start && light.end
+						? distanceToLineSegment(point.x, point.y, light.start.x, light.start.y, light.end.x, light.end.y)
+						: Math.hypot(light.x - point.x, light.y - point.y);
+					if (distance <= 15) return index;
+				}
+				return -1;
+			};
+
+			const toggleMapLight = (light: { active?: boolean; name?: string }) => {
+				saveToHistory();
+				light.active = light.active === false;
+				updateFlickerAnimation();
+				redrawAnnotations();
+				plugin.saveMapAnnotations(config, el);
+				new Notice(light.active ? `${light.name || 'Light'} lit` : `${light.name || 'Light'} extinguished`);
+			};
+
 			// Tool-aware mouse handlers
 			viewport.addEventListener('mousedown', (e: MouseEvent) => {
 				// Ensure viewport has focus so keyboard shortcuts work
@@ -9634,6 +9656,15 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					return;
 				}
 				
+				if (isLightsView() && activeTool !== 'player-view' && activeTool !== 'walllight-draw') {
+					const lightIndex = findMapLight(mapPos);
+					if (lightIndex >= 0) {
+						toggleMapLight(config.lightSources[lightIndex]);
+						e.preventDefault();
+						return;
+					}
+				}
+
 				if (activeTool === 'pan') {
 					isDragging = true;
 					startX = e.clientX - translateX;
@@ -11810,6 +11841,287 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				}
 			});
 
+			let dismissLightMenu: (() => void) | undefined;
+			const showMapLightContextMenu = (e: MouseEvent, lightIndex: number) => {
+				dismissLightMenu?.();
+				e.preventDefault();
+				const light = config.lightSources[lightIndex];
+				// Create light context menu
+				const menuDocument = viewport.ownerDocument;
+				const contextMenu = menuDocument.createElement('div');
+				contextMenu.addClass('dnd-map-context-menu');
+				contextMenu.style.position = 'fixed';
+				contextMenu.style.left = `${e.clientX}px`;
+				contextMenu.style.top = `${e.clientY}px`;
+
+				// Light name header
+				const header = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
+				header.textContent = light.name || 'Light Source';
+
+				// Active/Inactive toggle
+				const isActive = light.active !== false;
+				const toggleOption = contextMenu.createDiv({
+					cls: 'dnd-map-context-menu-item'
+				});
+				toggleOption.innerHTML = isActive
+					? `<span>🔆</span> Active (click to extinguish)`
+					: `<span>💡</span> Inactive (click to ignite)`;
+				toggleOption.addEventListener('click', () => {
+					toggleMapLight(light);
+					closeMenu();
+				});
+
+				// Separator
+				contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
+
+				if (light.type === 'walllight') {
+					// Wall light: show bright/dim radius editors
+					const radiusHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
+					radiusHeader.textContent = 'Light Radius (ft):';
+
+					// Bright radius
+					const brightRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+					brightRow.style.display = 'flex';
+					brightRow.style.alignItems = 'center';
+					brightRow.style.gap = '8px';
+					brightRow.style.padding = '8px';
+					brightRow.createEl('span', { text: 'Bright:' }).style.fontSize = '12px';
+					const brightInput = brightRow.createEl('input', {
+						attr: { type: 'number', min: '0', max: '120', step: '5', value: String(light.bright || 15) }
+					});
+					brightInput.style.width = '60px';
+					brightInput.style.textAlign = 'center';
+					brightInput.addEventListener('click', (e) => e.stopPropagation());
+					brightInput.addEventListener('change', () => {
+						light.bright = Math.max(0, parseInt(brightInput.value) || 0);
+						redrawAnnotations();
+						plugin.saveMapAnnotations(config, el);
+						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+					});
+
+					// Dim radius
+					const dimRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+					dimRow.style.display = 'flex';
+					dimRow.style.alignItems = 'center';
+					dimRow.style.gap = '8px';
+					dimRow.style.padding = '8px';
+					dimRow.createEl('span', { text: 'Dim:' }).style.fontSize = '12px';
+					const dimInput = dimRow.createEl('input', {
+						attr: { type: 'number', min: '0', max: '120', step: '5', value: String(light.dim || 15) }
+					});
+					dimInput.style.width = '60px';
+					dimInput.style.textAlign = 'center';
+					dimInput.addEventListener('click', (e) => e.stopPropagation());
+					dimInput.addEventListener('change', () => {
+						light.dim = Math.max(0, parseInt(dimInput.value) || 0);
+						redrawAnnotations();
+						plugin.saveMapAnnotations(config, el);
+						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+					});
+				} else {
+					// Change light type header
+					const typeHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
+					typeHeader.textContent = 'Change Type:';
+
+					// Light type options (derived from canonical catalogue)
+					const lightTypes = PLACEABLE_LIGHT_TYPES.map(type => {
+						const s = LIGHT_SOURCES[type];
+						const range = s.bright > 0 ? `${s.bright}ft` : `${s.dim}ft dim`;
+						return { type, icon: s.icon, name: `${s.name} (${range})` };
+					});
+
+					lightTypes.forEach(({ type, icon, name }) => {
+						const option = contextMenu.createDiv({
+							cls: 'dnd-map-context-menu-item' + (light.type === type ? ' active' : '')
+						});
+						option.innerHTML = `<span>${icon}</span> ${name}`;
+						option.addEventListener('click', () => {
+							saveToHistory();
+							const lightDef = LIGHT_SOURCES[type];
+							light.type = type;
+							light.bright = lightDef.bright;
+							light.dim = lightDef.dim;
+							light.name = lightDef.name;
+							light.cone = 'cone' in lightDef ? lightDef.cone : false;
+							updateFlickerAnimation();
+							redrawAnnotations();
+							plugin.saveMapAnnotations(config, el);
+							if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+							closeMenu();
+							new Notice(`Changed to ${lightDef.name}`);
+						});
+					});
+
+					// Direction control for cone lights (bullseye lantern)
+					if (light.cone) {
+						contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
+
+						const dirHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
+						dirHeader.textContent = 'Aim Direction:';
+
+						// Direction preset buttons (compass directions)
+						const dirPresets = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+						dirPresets.style.display = 'flex';
+						dirPresets.style.justifyContent = 'space-around';
+						dirPresets.style.padding = '8px 4px';
+
+						const directions = [
+							{ label: '↑', angle: -90, title: 'North' },
+							{ label: '→', angle: 0, title: 'East' },
+							{ label: '↓', angle: 90, title: 'South' },
+							{ label: '←', angle: 180, title: 'West' },
+						];
+
+						directions.forEach(({ label, angle, title }) => {
+							const btn = dirPresets.createEl('button', { text: label });
+							btn.title = title;
+							btn.style.width = '32px';
+							btn.style.height = '32px';
+							btn.style.fontSize = '16px';
+							btn.style.cursor = 'pointer';
+							btn.style.border = (light.direction || 0) === angle ? '2px solid var(--interactive-accent)' : '1px solid var(--background-modifier-border)';
+							btn.style.borderRadius = '4px';
+							btn.style.background = 'var(--background-secondary)';
+							btn.addEventListener('click', (e) => {
+								e.stopPropagation();
+								light.direction = angle;
+								redrawAnnotations();
+								plugin.saveMapAnnotations(config, el);
+								if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+								// Update button styles
+								dirPresets.querySelectorAll('button').forEach((b: HTMLButtonElement) => {
+									b.style.border = '1px solid var(--background-modifier-border)';
+								});
+								btn.style.border = '2px solid var(--interactive-accent)';
+							});
+						});
+
+						// Fine rotation slider
+						const sliderContainer = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+						sliderContainer.style.display = 'flex';
+						sliderContainer.style.alignItems = 'center';
+						sliderContainer.style.gap = '8px';
+						sliderContainer.style.padding = '8px';
+
+						const sliderLabel = sliderContainer.createEl('span', { text: '🔄' });
+						sliderLabel.style.fontSize = '14px';
+
+						const slider = sliderContainer.createEl('input');
+						slider.type = 'range';
+						slider.min = '-180';
+						slider.max = '180';
+						slider.value = String(light.direction || 0);
+						slider.style.flex = '1';
+						slider.style.cursor = 'pointer';
+
+						const angleDisplay = sliderContainer.createEl('span', { text: `${light.direction || 0}°` });
+						angleDisplay.style.minWidth = '40px';
+						angleDisplay.style.textAlign = 'right';
+						angleDisplay.style.fontSize = '12px';
+
+						slider.addEventListener('input', (e) => {
+							const angle = parseInt((e.target as HTMLInputElement).value);
+							light.direction = angle;
+							angleDisplay.textContent = `${angle}°`;
+							redrawAnnotations();
+						});
+
+						slider.addEventListener('change', () => {
+							plugin.saveMapAnnotations(config, el);
+							if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+						});
+					}
+				} // end else (non-walllight type picker)
+
+				// Custom colour picker for all light sources
+				{
+					const lightDefaultColor = getDefaultLightColor(light.type);
+					contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
+					const colorHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
+					colorHeader.textContent = 'Light Colour:';
+					const colorRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+					colorRow.style.display = 'flex';
+					colorRow.style.alignItems = 'center';
+					colorRow.style.gap = '8px';
+					colorRow.style.padding = '8px';
+					const colorPicker = colorRow.createEl('input', {
+						attr: { type: 'color', value: light.customColor || lightDefaultColor }
+					});
+					colorPicker.style.width = '60px';
+					colorPicker.style.height = '30px';
+					colorPicker.style.border = 'none';
+					colorPicker.style.cursor = 'pointer';
+					colorPicker.addEventListener('input', (e) => {
+						e.stopPropagation();
+						if (!light.customColor) saveToHistory(); // snapshot before first change
+						light.customColor = (e.target as HTMLInputElement).value;
+						redrawAnnotations();
+					});
+					colorPicker.addEventListener('change', () => {
+						plugin.saveMapAnnotations(config, el);
+						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+						new Notice(`Light colour set to ${light.customColor}`);
+					});
+					colorPicker.addEventListener('click', (e) => e.stopPropagation());
+					const resetBtn = colorRow.createEl('button', { text: 'Reset' });
+					resetBtn.style.padding = '4px 8px';
+					resetBtn.style.fontSize = '11px';
+					resetBtn.style.cursor = 'pointer';
+					resetBtn.addEventListener('click', (e) => {
+						e.stopPropagation();
+						saveToHistory();
+						delete light.customColor;
+						colorPicker.value = lightDefaultColor;
+						redrawAnnotations();
+						plugin.saveMapAnnotations(config, el);
+						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+						new Notice('Light colour reset to default');
+					});
+				}
+
+				// Separator
+				contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
+
+				// Duplicate option
+				const duplicateOption = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+				duplicateOption.innerHTML = `<span>📋</span> Duplicate`;
+				duplicateOption.addEventListener('click', () => {
+					duplicateElement('light', lightIndex);
+					closeMenu();
+				});
+
+				// Delete option
+				const deleteOption = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item delete' });
+				deleteOption.innerHTML = `<span>🗑️</span> Delete`;
+				deleteOption.addEventListener('click', () => {
+					saveToHistory();
+					config.lightSources.splice(lightIndex, 1);
+					updateFlickerAnimation();
+					redrawAnnotations();
+					plugin.saveMapAnnotations(config, el);
+					if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+					closeMenu();
+					new Notice('Light removed');
+				});
+
+				const closeMenu = () => {
+					contextMenu.remove();
+					menuDocument.removeEventListener('click', onOutsideClick);
+					dismissLightMenu = undefined;
+				};
+				const onOutsideClick = (event: MouseEvent) => {
+					if (!contextMenu.contains(event.target as Node)) closeMenu();
+				};
+
+				menuDocument.body.appendChild(contextMenu);
+				const menuRect = contextMenu.getBoundingClientRect();
+				const { innerWidth, innerHeight } = menuDocument.defaultView ?? window;
+				contextMenu.style.left = `${Math.max(10, (innerWidth - menuRect.width) / 2)}px`;
+				contextMenu.style.top = `${Math.max(10, (innerHeight - menuRect.height) / 2)}px`;
+				menuDocument.addEventListener('click', onOutsideClick);
+				dismissLightMenu = closeMenu;
+			};
+
 			// Right-click for marker context menu
 			viewport.addEventListener('contextmenu', (e: MouseEvent) => {
 				// Ignore right-clicks on UI panels
@@ -11819,6 +12131,14 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					return;
 				}
 				const mapPos = screenToMap(e.clientX, e.clientY);
+
+				if (isLightsView()) {
+					const lightIndex = findMapLight(mapPos);
+					if (lightIndex >= 0) {
+						showMapLightContextMenu(e, lightIndex);
+						return;
+					}
+				}
 
 				const hitRoomAnnotation = findRoomAnnotationAtPoint(mapPos.x, mapPos.y);
 				if (hitRoomAnnotation) {
@@ -13017,318 +13337,15 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					}
 				}
 				
-				// Check if right-clicking on a light source (only in lights view)
-				if (config.activeLayer === 'Background' && (backgroundEditView === 'all' || backgroundEditView === 'lights') && config.lightSources && config.lightSources.length > 0) {
-					const lightClickRadius = 15;
-					for (let i = config.lightSources.length - 1; i >= 0; i--) {
-						const light = config.lightSources[i];
-						let hitLight = false;
-						if (light.start && light.end && light.type === 'walllight') {
-							// Wall light: check distance to line segment
-							const lx = light.end.x - light.start.x;
-							const ly = light.end.y - light.start.y;
-							const lenSq = lx * lx + ly * ly;
-							let t = lenSq === 0 ? 0 : ((mapPos.x - light.start.x) * lx + (mapPos.y - light.start.y) * ly) / lenSq;
-							t = Math.max(0, Math.min(1, t));
-							const px = light.start.x + t * lx;
-							const py = light.start.y + t * ly;
-							const lineDist = Math.sqrt(Math.pow(px - mapPos.x, 2) + Math.pow(py - mapPos.y, 2));
-							hitLight = lineDist <= lightClickRadius;
-						} else {
-							const dist = Math.sqrt(Math.pow(light.x - mapPos.x, 2) + Math.pow(light.y - mapPos.y, 2));
-							hitLight = dist <= lightClickRadius;
-						}
-						if (hitLight) {
-							e.preventDefault();
-							
-							// Create light context menu
-							const contextMenu = document.createElement('div');
-							contextMenu.addClass('dnd-map-context-menu');
-							contextMenu.style.position = 'fixed';
-							contextMenu.style.left = `${e.clientX}px`;
-							contextMenu.style.top = `${e.clientY}px`;
-							
-							// Light name header
-							const header = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
-							header.textContent = light.name || 'Light Source';
-							
-							// Active/Inactive toggle
-							const isActive = light.active !== false;
-							const toggleOption = contextMenu.createDiv({ 
-								cls: 'dnd-map-context-menu-item'
-							});
-							toggleOption.innerHTML = isActive 
-								? `<span>🔆</span> Active (click to extinguish)`
-								: `<span>💡</span> Inactive (click to ignite)`;
-							toggleOption.addEventListener('click', () => {
-								saveToHistory();
-								light.active = !isActive;
-								updateFlickerAnimation();
-								redrawAnnotations();
-								plugin.saveMapAnnotations(config, el);
-								if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-								new Notice(light.active ? `${light.name || 'Light'} lit` : `${light.name || 'Light'} extinguished`);
-							});
-							
-							// Separator
-							contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
-							
-							if (light.type === 'walllight') {
-								// Wall light: show bright/dim radius editors
-								const radiusHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
-								radiusHeader.textContent = 'Light Radius (ft):';
-								
-								// Bright radius
-								const brightRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-								brightRow.style.display = 'flex';
-								brightRow.style.alignItems = 'center';
-								brightRow.style.gap = '8px';
-								brightRow.style.padding = '8px';
-								brightRow.createEl('span', { text: 'Bright:' }).style.fontSize = '12px';
-								const brightInput = brightRow.createEl('input', {
-									attr: { type: 'number', min: '0', max: '120', step: '5', value: String(light.bright || 15) }
-								});
-								brightInput.style.width = '60px';
-								brightInput.style.textAlign = 'center';
-								brightInput.addEventListener('click', (e) => e.stopPropagation());
-								brightInput.addEventListener('change', () => {
-									light.bright = Math.max(0, parseInt(brightInput.value) || 0);
-									redrawAnnotations();
-									plugin.saveMapAnnotations(config, el);
-									if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								});
-								
-								// Dim radius
-								const dimRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-								dimRow.style.display = 'flex';
-								dimRow.style.alignItems = 'center';
-								dimRow.style.gap = '8px';
-								dimRow.style.padding = '8px';
-								dimRow.createEl('span', { text: 'Dim:' }).style.fontSize = '12px';
-								const dimInput = dimRow.createEl('input', {
-									attr: { type: 'number', min: '0', max: '120', step: '5', value: String(light.dim || 15) }
-								});
-								dimInput.style.width = '60px';
-								dimInput.style.textAlign = 'center';
-								dimInput.addEventListener('click', (e) => e.stopPropagation());
-								dimInput.addEventListener('change', () => {
-									light.dim = Math.max(0, parseInt(dimInput.value) || 0);
-									redrawAnnotations();
-									plugin.saveMapAnnotations(config, el);
-									if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								});
-							} else {
-							// Change light type header
-							const typeHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
-							typeHeader.textContent = 'Change Type:';
-							
-							// Light type options (derived from canonical catalogue)
-							const lightTypes = PLACEABLE_LIGHT_TYPES.map(type => {
-								const s = LIGHT_SOURCES[type];
-								const range = s.bright > 0 ? `${s.bright}ft` : `${s.dim}ft dim`;
-								return { type, icon: s.icon, name: `${s.name} (${range})` };
-							});
-							
-							lightTypes.forEach(({ type, icon, name }) => {
-								const option = contextMenu.createDiv({ 
-									cls: 'dnd-map-context-menu-item' + (light.type === type ? ' active' : '')
-								});
-								option.innerHTML = `<span>${icon}</span> ${name}`;
-								option.addEventListener('click', () => {
-									saveToHistory();
-									const lightDef = LIGHT_SOURCES[type];
-									light.type = type;
-									light.bright = lightDef.bright;
-									light.dim = lightDef.dim;
-									light.name = lightDef.name;
-									light.cone = 'cone' in lightDef ? lightDef.cone : false;
-									updateFlickerAnimation();
-									redrawAnnotations();
-									plugin.saveMapAnnotations(config, el);
-									if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-									if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-									new Notice(`Changed to ${lightDef.name}`);
-								});
-							});
-							
-							// Direction control for cone lights (bullseye lantern)
-							if (light.cone) {
-								contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
-								
-								const dirHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
-								dirHeader.textContent = 'Aim Direction:';
-								
-								// Direction preset buttons (compass directions)
-								const dirPresets = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-								dirPresets.style.display = 'flex';
-								dirPresets.style.justifyContent = 'space-around';
-								dirPresets.style.padding = '8px 4px';
-								
-								const directions = [
-									{ label: '↑', angle: -90, title: 'North' },
-									{ label: '→', angle: 0, title: 'East' },
-									{ label: '↓', angle: 90, title: 'South' },
-									{ label: '←', angle: 180, title: 'West' },
-								];
-								
-								directions.forEach(({ label, angle, title }) => {
-									const btn = dirPresets.createEl('button', { text: label });
-									btn.title = title;
-									btn.style.width = '32px';
-									btn.style.height = '32px';
-									btn.style.fontSize = '16px';
-									btn.style.cursor = 'pointer';
-									btn.style.border = (light.direction || 0) === angle ? '2px solid var(--interactive-accent)' : '1px solid var(--background-modifier-border)';
-									btn.style.borderRadius = '4px';
-									btn.style.background = 'var(--background-secondary)';
-									btn.addEventListener('click', (e) => {
-										e.stopPropagation();
-										light.direction = angle;
-										redrawAnnotations();
-										plugin.saveMapAnnotations(config, el);
-										if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-										// Update button styles
-										dirPresets.querySelectorAll('button').forEach((b: HTMLButtonElement) => {
-											b.style.border = '1px solid var(--background-modifier-border)';
-										});
-										btn.style.border = '2px solid var(--interactive-accent)';
-									});
-								});
-								
-								// Fine rotation slider
-								const sliderContainer = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-								sliderContainer.style.display = 'flex';
-								sliderContainer.style.alignItems = 'center';
-								sliderContainer.style.gap = '8px';
-								sliderContainer.style.padding = '8px';
-								
-								const sliderLabel = sliderContainer.createEl('span', { text: '🔄' });
-								sliderLabel.style.fontSize = '14px';
-								
-								const slider = sliderContainer.createEl('input');
-								slider.type = 'range';
-								slider.min = '-180';
-								slider.max = '180';
-								slider.value = String(light.direction || 0);
-								slider.style.flex = '1';
-								slider.style.cursor = 'pointer';
-								
-								const angleDisplay = sliderContainer.createEl('span', { text: `${light.direction || 0}°` });
-								angleDisplay.style.minWidth = '40px';
-								angleDisplay.style.textAlign = 'right';
-								angleDisplay.style.fontSize = '12px';
-								
-								slider.addEventListener('input', (e) => {
-									const angle = parseInt((e.target as HTMLInputElement).value);
-									light.direction = angle;
-									angleDisplay.textContent = `${angle}°`;
-									redrawAnnotations();
-								});
-								
-								slider.addEventListener('change', () => {
-									plugin.saveMapAnnotations(config, el);
-									if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								});
-							}
-							} // end else (non-walllight type picker)
-							
-// Custom colour picker for all light sources
-										{
-											const lightDefaultColor = getDefaultLightColor(light.type);
-											contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
-											const colorHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
-											colorHeader.textContent = 'Light Colour:';
-											const colorRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-											colorRow.style.display = 'flex';
-											colorRow.style.alignItems = 'center';
-											colorRow.style.gap = '8px';
-											colorRow.style.padding = '8px';
-											const colorPicker = colorRow.createEl('input', {
-												attr: { type: 'color', value: light.customColor || lightDefaultColor }
-											});
-											colorPicker.style.width = '60px';
-											colorPicker.style.height = '30px';
-											colorPicker.style.border = 'none';
-											colorPicker.style.cursor = 'pointer';
-											colorPicker.addEventListener('input', (e) => {
-												e.stopPropagation();
-												if (!light.customColor) saveToHistory(); // snapshot before first change
-												light.customColor = (e.target as HTMLInputElement).value;
-												redrawAnnotations();
-											});
-											colorPicker.addEventListener('change', () => {
-												plugin.saveMapAnnotations(config, el);
-												if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-												new Notice(`Light colour set to ${light.customColor}`);
-											});
-											colorPicker.addEventListener('click', (e) => e.stopPropagation());
-											const resetBtn = colorRow.createEl('button', { text: 'Reset' });
-											resetBtn.style.padding = '4px 8px';
-											resetBtn.style.fontSize = '11px';
-											resetBtn.style.cursor = 'pointer';
-											resetBtn.addEventListener('click', (e) => {
-												e.stopPropagation();
-												saveToHistory();
-												delete light.customColor;
-												colorPicker.value = lightDefaultColor;
-												redrawAnnotations();
-												plugin.saveMapAnnotations(config, el);
-												if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-												new Notice('Light colour reset to default');
-								});
-							}
-							
-							// Separator
-							contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
-							
-							// Duplicate option
-							const duplicateOption = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-							duplicateOption.innerHTML = `<span>📋</span> Duplicate`;
-							duplicateOption.addEventListener('click', () => {
-								duplicateElement('light', i);
-								if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-							});
-							
-							// Delete option
-							const deleteOption = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item delete' });
-							deleteOption.innerHTML = `<span>🗑️</span> Delete`;
-							deleteOption.addEventListener('click', () => {
-								saveToHistory();
-								config.lightSources.splice(i, 1);
-								updateFlickerAnimation();
-								redrawAnnotations();
-								plugin.saveMapAnnotations(config, el);
-								if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-								new Notice('Light removed');
-							});
-							
-							// Add to body and remove on outside click
-							document.body.appendChild(contextMenu);
-
-							// Center on viewport after appending (so we know menu dimensions)
-							const menuRect = contextMenu.getBoundingClientRect();
-							const viewportWidth = window.innerWidth;
-							const viewportHeight = window.innerHeight;
-							const centerLeft = Math.max(10, (viewportWidth - menuRect.width) / 2);
-							const centerTop = Math.max(10, (viewportHeight - menuRect.height) / 2);
-							contextMenu.style.left = `${centerLeft}px`;
-							contextMenu.style.top = `${centerTop}px`;
-
-							const removeMenu = (event: MouseEvent) => {
-								if (!contextMenu.contains(event.target as Node)) {
-									if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-									document.removeEventListener('click', removeMenu);
-								}
-							};
-							setTimeout(() => document.addEventListener('click', removeMenu), 10);
-							
-							return;
-						}
+				// Show All retains its usual ordering, including token menus above lights.
+				if (config.activeLayer === 'Background' && backgroundEditView === 'all') {
+					const lightIndex = findMapLight(mapPos);
+					if (lightIndex >= 0) {
+						showMapLightContextMenu(e, lightIndex);
+						return;
 					}
 				}
-				
+
 				// Check if right-clicking on a wall segment (only in walls view)
 				if (config.activeLayer === 'Background' && (backgroundEditView === 'all' || backgroundEditView === 'walls') && config.walls && config.walls.length > 0) {
 					const wallClickRadius = 10;
@@ -14046,6 +14063,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			const ownerWindow = viewport.ownerDocument.defaultView;
 			ownerWindow?.addEventListener('blur', cancelDragOnBlur);
 			const releaseMap = () => {
+				dismissLightMenu?.();
 				ownerWindow?.removeEventListener('blur', cancelDragOnBlur);
 				finishTokenDrag(false, true);
 				_cancelPendingAutoPan();
