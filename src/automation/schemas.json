@@ -1158,5 +1158,82 @@
       "required": [],
       "additionalProperties": false
     }
+  },
+  "list_quick_add_token_widgets": {
+    "description": "List all token reserves and their ordered marker entries in one scene.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scenePath": {"type":"string","minLength":1,"description":"Full vault-relative Markdown path in the requested campaign."},
+        "sceneId": {"type":"string","minLength":1,"description":"Stable scene ID returned when the first widget is created."},
+        "sceneName": {"type":"string","minLength":1,"description":"Exact scene title or filename stem. Must identify one scene in the campaign."}
+      },
+      "required": [],
+      "additionalProperties": false,
+      "oneOf": [{"required":["scenePath"]},{"required":["sceneId"]},{"required":["sceneName"]}]
+    }
+  },
+  "create_quick_add_token_widget": {
+    "description": "Insert an empty Quick Add Token widget into a scene and return its stable scene and widget IDs.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scenePath": {"type":"string","minLength":1,"description":"Full vault-relative Markdown path in the requested campaign."},
+        "sceneId": {"type":"string","minLength":1,"description":"Stable scene ID returned when the first widget is created."},
+        "sceneName": {"type":"string","minLength":1,"description":"Exact scene title or filename stem. Must identify one scene in the campaign."}
+      },
+      "required": [],
+      "additionalProperties": false,
+      "oneOf": [{"required":["scenePath"]},{"required":["sceneId"]},{"required":["sceneName"]}]
+    }
+  },
+  "add_quick_add_tokens": {
+    "description": "Add existing library markers to a widget. Duplicates are ignored. Marker names must match exactly and uniquely.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scenePath": {"type":"string","minLength":1,"description":"Full vault-relative Markdown path in the requested campaign."},
+        "sceneId": {"type":"string","minLength":1,"description":"Stable scene ID returned when the first widget is created."},
+        "sceneName": {"type":"string","minLength":1,"description":"Exact scene title or filename stem. Must identify one scene in the campaign."},
+        "widgetId": {"type":"string","minLength":1},
+        "markerIds": {"type":"array","minItems":1,"items":{"type":"string","minLength":1}},
+        "markerNames": {"type":"array","minItems":1,"items":{"type":"string","minLength":1}}
+      },
+      "required": ["widgetId"],
+      "additionalProperties": false,
+      "allOf": [{"oneOf":[{"required":["scenePath"]},{"required":["sceneId"]},{"required":["sceneName"]}]},{"oneOf":[{"required":["markerIds"]},{"required":["markerNames"]}]}]
+    }
+  },
+  "remove_quick_add_tokens": {
+    "description": "Remove reserve entries by marker ID. Map instances and marker definitions are preserved.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scenePath": {"type":"string","minLength":1,"description":"Full vault-relative Markdown path in the requested campaign."},
+        "sceneId": {"type":"string","minLength":1,"description":"Stable scene ID returned when the first widget is created."},
+        "sceneName": {"type":"string","minLength":1,"description":"Exact scene title or filename stem. Must identify one scene in the campaign."},
+        "widgetId": {"type":"string","minLength":1},
+        "markerIds": {"type":"array","minItems":1,"items":{"type":"string","minLength":1}}
+      },
+      "required": ["widgetId","markerIds"],
+      "additionalProperties": false,
+      "oneOf": [{"required":["scenePath"]},{"required":["sceneId"]},{"required":["sceneName"]}]
+    }
+  },
+  "reorder_quick_add_tokens": {
+    "description": "Set the order of a widget's reserve. Supply every current marker ID exactly once.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scenePath": {"type":"string","minLength":1,"description":"Full vault-relative Markdown path in the requested campaign."},
+        "sceneId": {"type":"string","minLength":1,"description":"Stable scene ID returned when the first widget is created."},
+        "sceneName": {"type":"string","minLength":1,"description":"Exact scene title or filename stem. Must identify one scene in the campaign."},
+        "widgetId": {"type":"string","minLength":1},
+        "markerIds": {"type":"array","minItems":0,"items":{"type":"string","minLength":1},"uniqueItems":true}
+      },
+      "required": ["widgetId","markerIds"],
+      "additionalProperties": false,
+      "oneOf": [{"required":["scenePath"]},{"required":["sceneId"]},{"required":["sceneName"]}]
+    }
   }
 }

@@ -20,6 +20,8 @@ import { MapCreationModal, BATTLEMAP_TEMPLATE_FOLDER } from "./map/MapCreationMo
 import { MapManagerModal } from "./map/MapManagerModal";
 import { TemplatePickerModal } from "./map/TemplatePickerModal";
 import { buildMapInlineMarkdown, handleInlineMapInteraction, parseMapCodeblockMarkdown, parseMapInlineMarkdown, renderInlineMapWidgets } from "./map/InlineMapBlock";
+import { insertQuickAddTokenWidget, renderQuickAddTokenWidget } from "./scene/QuickAddTokenWidget";
+import { QUICK_ADD_TOKEN_BLOCK } from "./scene/quickAddTokens";
 import { magicWandDetect } from "./map/MagicWandWallModal";
 import { MarkerLibrary } from "./marker/MarkerLibrary";
 import { MarkerReference, MarkerDefinition, MarkerType, CREATURE_SIZE_SQUARES, CreatureSize, Layer } from "./marker/MarkerTypes";
@@ -425,6 +427,20 @@ export default class DndCampaignHubPlugin extends Plugin {
     // Register markdown code block processor for rendering maps
     this.registerMarkdownCodeBlockProcessor('dnd-map', (source, el, ctx) => {
       this.renderMapView(source, el, ctx);
+    });
+
+    this.registerMarkdownCodeBlockProcessor(QUICK_ADD_TOKEN_BLOCK, (source, el, ctx) => {
+      renderQuickAddTokenWidget(source, el, ctx, this);
+    });
+    this.addCommand({
+      id: "insert-quick-add-token-widget",
+      name: "Insert Quick Add Token widget",
+      checkCallback: checking => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || this.app.metadataCache.getFileCache(file)?.frontmatter?.type !== "scene") return false;
+        if (!checking) void insertQuickAddTokenWidget(this, file);
+        return true;
+      },
     });
 
     // Register markdown code block processor for rendering encounter cards
@@ -1950,6 +1966,7 @@ export default class DndCampaignHubPlugin extends Plugin {
   }
 
   onunload() {
+    this.mapController?.cancelQuickTokenPlacement();
     this.agentRequestProcessor?.stop();
     this.agentContentApi?.dispose();
     // Flush any debounced map saves before shutdown
@@ -2130,6 +2147,7 @@ export default class DndCampaignHubPlugin extends Plugin {
 				break;
 
 			case "scene":
+				createBtn("Quick Add Token", "dnd-hub-btn-create", () => insertQuickAddTokenWidget(this, file), "Insert a token reserve in this scene");
 				createBtn("▶️ Start Scene", "dnd-hub-btn-extra", async () => {
 					await this.updateSceneFrontmatter(file, { status: "in-progress" });
 					await this.openSessionRunDashboard(campaignPathForNote());
@@ -3812,7 +3830,8 @@ export default class DndCampaignHubPlugin extends Plugin {
 	//  Map Persistence (delegated to map/MapPersistence) 
 
 	saveMapAnnotations(config: any, el: HTMLElement) {
-		return saveMapAnnotationsFn(this, config, el);
+		saveMapAnnotationsFn(this, config, el);
+		this.mapController.recordMapSave(config.mapId, config);
 	}
 
 	private async _flushMapSave(mapId: string) {

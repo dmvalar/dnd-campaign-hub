@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "requestId": "gate-reserve-preview-001",
+  "campaignPath": "ttrpgs/My Campaign",
+  "dryRun": true,
+  "operations": [
+    {
+      "id": "reserve",
+      "type": "create_quick_add_token_widget",
+      "input": { "scenePath": "ttrpgs/My Campaign/The Keep/Scenes/Scene 1 - The Gate.md" }
+    },
+    {
+      "id": "rivals",
+      "type": "add_quick_add_tokens",
+      "input": {
+        "sceneId": { "$ref": "reserve.sceneId" },
+        "widgetId": { "$ref": "reserve.widgetId" },
+        "markerNames": ["Captain Vale", "Sister Ada"]
+      }
+    }
+  ]
+}

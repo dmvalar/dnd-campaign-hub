@@ -9,11 +9,15 @@ import schemas from "./schemas.json";
 import { MAP_IMAGE_EXTENSIONS } from "../map/types";
 import { VAULT_AGENT_GUIDE } from "./agentGuide";
 import { campaignPathForName } from "../campaign/CampaignCreationService";
+import { QUICK_ADD_SCENE_ID } from "../scene/quickAddTokens";
 
 export const AGENT_DIRECTORY = ".dnd-hub/agent";
 export const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
-// Only replace the exact, unedited guide generated before create_campaign existed.
-const LEGACY_AGENT_GUIDE_SHA256 = "e89730fbc8104356eb4688c7137319295adae52f079be4386b42d9ac09f8610b";
+// Upgrade only exact, unedited versions of the generated guide.
+const LEGACY_AGENT_GUIDE_SHA256 = new Set([
+  "e89730fbc8104356eb4688c7137319295adae52f079be4386b42d9ac09f8610b",
+  "34ad0bee0373a4e38330bc6cc9ce12d8276b66ae53cbd82c88b08072aed7de37",
+]);
 
 export async function ensureAgentDirectories(plugin: DndCampaignHubPlugin): Promise<void> {
   const adapter = plugin.app.vault.adapter;
@@ -30,7 +34,7 @@ export async function ensureAgentDirectories(plugin: DndCampaignHubPlugin): Prom
     if (before === VAULT_AGENT_GUIDE) return;
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(before.replace(/\r\n/g, "\n")));
     const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
-    if (hash === LEGACY_AGENT_GUIDE_SHA256) {
+    if (LEGACY_AGENT_GUIDE_SHA256.has(hash)) {
       await adapter.process(guidePath, current => current === before ? VAULT_AGENT_GUIDE : current);
     }
   }
@@ -85,7 +89,7 @@ export class AgentContentApi {
       referenceSyntax: { $ref: "precedingOperationId.notePath" },
       limits: { operations: 100, requestBytes: MAX_REQUEST_BYTES },
       notes: ["Images must already exist in the vault.", "Preview IDs are provisional; use batch references.",
-        "Creation is create-only; existing authored notes are only updated for supported relationships.",
+        "Existing authored notes can be updated through supported relationships and Quick Add Token widget operations.",
         "create_campaign must be the sole operation. Its campaignPath is optional and must match ttrpgs/<name> if supplied. Other batches require an existing campaignPath.",
         "Reusing a committed request ID replays its outcome. Use a new ID after correcting a failed request."] };
   }
@@ -232,8 +236,9 @@ export class AgentContentApi {
       }
       if (type && fm?.type !== type) continue;
       const name = typeof fm?.name === "string" ? fm.name : file.basename;
-      if (query && !`${name}\n${file.path}`.toLowerCase().includes(query.toLowerCase())) continue;
-      found.push({ path: file.path, name, type: fm?.type, tokenId: fm?.token_id });
+      const sceneId = fm?.type === "scene" ? fm[QUICK_ADD_SCENE_ID] : undefined;
+      if (query && !`${name}\n${file.path}\n${sceneId ?? ""}`.toLowerCase().includes(query.toLowerCase())) continue;
+      found.push({ path: file.path, name, type: fm?.type, tokenId: fm?.token_id, ...(sceneId ? { sceneId } : {}) });
       if (found.length >= 100) break;
     }
     return found;

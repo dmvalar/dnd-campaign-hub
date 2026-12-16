@@ -58,7 +58,7 @@ Six MCP tools keep automatic tool discovery small:
 | `dnd_hub_search` | Find existing content by name/path and optional entity type. |
 | `dnd_hub_read_note` | Read a campaign or shared bestiary note. |
 | `dnd_hub_list_assets` | Find existing vault image paths. |
-| `dnd_hub_create_batch` | Preview or create a campaign or a batch of linked content. |
+| `dnd_hub_create_batch` | Preview or create linked content and manage scene token reserves. |
 
 Fetch only the schemas needed for the task. The bridge generates request IDs when omitted, but supplying an explicit ID makes interrupted calls easier to identify. A timeout stops waiting; it does not cancel the queued request.
 
@@ -76,6 +76,11 @@ The source of the machine-readable input schemas is [schemas.json](../src/automa
 | `create_encounter` | `name`, `creatures` | Uses linked monster/NPC statblocks and the plugin's difficulty calculation. Supports count, fixed initiative including zero, current/temp HP, friendly/hidden state, selected party, and an optional scene link. Registers the stored encounter. |
 | `create_map` | `name`, `imagePath` | Creates a native annotation record and map note. Accepts grid, scale and paired image width/height. Starts with blank annotations. Returns `notePath`, `mapId`. |
 | `create_session` | No fields required inside `input` | Creates the next planned session in the explicit campaign. Supports date/title/number, linked adventures, planned scenes, starting scene, party, location and prep text; updates relevant backlinks. |
+| `list_quick_add_token_widgets` | One scene selector | Returns the scene ID when assigned and every widget with its ordered markers. |
+| `create_quick_add_token_widget` | One scene selector | Appends an empty reserve to the scene. Assigns a scene ID on first use and returns the new widget ID. |
+| `add_quick_add_tokens` | One scene selector, `widgetId`, and either `markerIds` or `markerNames` | Appends existing library markers once each. Names must match one library entry exactly, ignoring case. |
+| `remove_quick_add_tokens` | One scene selector, `widgetId`, `markerIds` | Removes entries from the reserve while preserving marker definitions and their map instances. |
+| `reorder_quick_add_tokens` | One scene selector, `widgetId`, `markerIds` | Sets the full reserve order. Include each current entry exactly once. |
 
 Run `create_campaign` as the sole operation in its batch. The plugin derives the folder as `ttrpgs/<trimmed name>`. Omit `campaignPath` or supply that exact path. All other creation batches require an existing, indexed campaign folder in `campaignPath` with a `World.md`. The bestiary is shared, matching the existing plugin convention, including the historical folder spelling `z_Beastiarity`.
 
@@ -84,6 +89,12 @@ Monster statblocks require size, creature type, AC, HP, speed, six ability score
 Token images must already exist as indexed raster files in the vault. Agents can generate/download artwork separately and put it into the vault first, then discover it using `list_assets`. The creation API does not generate images, download URLs or read arbitrary external files. Token sizing, image fit, colors and senses use the normal marker library. Fantasy Statblocks is optional: its supported registration is used when available, while existing same-name entries are preserved with a warning. The note also embeds its full statblock.
 
 Maps accept existing raster images. Supply both `width` and `height` when automatic media dimensions are unavailable. This version creates blank maps; automatic wall drawing, fog editing and token placement are not exposed by the batch API.
+
+## Manage a scene token reserve
+
+In Obsidian, run **Insert Quick Add Token widget** in a scene or use the scene's **Quick Add Token** action. **Edit reserve** opens the searchable library and shows suggestions from linked characters and encounters. Choose the target map and layer, then select a reserve token and click the map once. The default layer is **GM**. Escape cancels placement. The counts beside each reserve entry show existing instances on the selected map.
+
+From the API, use an exact `scenePath`, a `sceneId` returned by an earlier call, or an unambiguous `sceneName`. Use a new request ID to read the current reserve, since reusing a completed batch ID returns its original receipt. Each mutation returns the widget state at that step in the batch. [Create and populate a reserve](../examples/agent-authoring/quick-add-token-batch.json)
 
 ## Create a campaign
 
@@ -139,7 +150,7 @@ Creation batches share one mutation queue. Entire batches are validated before c
 
 Completed request IDs replay their stored outcomes, including after reload. Reusing an ID with different content is rejected. Corrected requests use a new ID. Crash-interrupted requests are deliberately not replayed automatically: file and third-party plugin storage cannot form one crash-atomic transaction. New notes carry `dnd_hub_authoring` metadata for recovery.
 
-Keep receipts in `.dnd-hub/agent/receipts` while relying on replay protection. Removing a receipt removes its retry history. Old completed request/result files may be archived together once agents no longer need their acknowledgements. This API version is create-only; arbitrary edits, renames, deletions and bulk repair of existing agent-written notes are separate work.
+Keep receipts in `.dnd-hub/agent/receipts` while relying on replay protection. Removing a receipt removes its retry history. Old completed request/result files may be archived together once agents no longer need their acknowledgements. Existing note edits are limited to supported relationship updates and scene token reserves.
 
 ## In-process API
 
