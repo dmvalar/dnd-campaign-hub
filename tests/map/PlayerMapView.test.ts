@@ -358,6 +358,82 @@ describe("player map scatter visibility", () => {
 });
 
 describe("player map camera state", () => {
+  it("shows the rotated viewport at the exact aspect ratio and keeps its center during manual zoom", () => {
+    const view = makeView();
+    const sled = { style: {} };
+    const rect = { width: 800, height: 400 };
+    Object.assign(view, {
+      mapReady: true,
+      mapImage: { naturalWidth: 1600, naturalHeight: 900 },
+      mapContainer: { querySelector: () => sled, getBoundingClientRect: () => rect },
+    });
+    view.setTabletopScale(2);
+    view.moveProjectionCamera(320, 200);
+    view.rotateProjectionCamera(90);
+    expect(view.getProjectionCameraFrame()).toMatchObject({ width: 400, height: 200, rotation: -90 });
+    view.zoomProjectionCamera(1.25);
+    let frame = view.getProjectionCameraFrame();
+    expect(frame.center.x).toBeCloseTo(320);
+    expect(frame.center.y).toBeCloseTo(200);
+    expect(frame).toMatchObject({ width: 320, height: 160, rotation: -90 });
+    rect.width = 500;
+    view.applyTabletopTransform();
+    frame = view.getProjectionCameraFrame();
+    expect(frame.center.x).toBeCloseTo(320);
+    expect(frame.center.y).toBeCloseTo(200);
+    expect(frame.width).toBe(200);
+    view.fitProjectionCamera();
+    expect(view.getState().camera.scale).toBeCloseTo(400 / 1600);
+    expect(view.getProjectionCameraFrame().center.x).toBeCloseTo(800);
+    expect(view.getProjectionCameraFrame().center.y).toBeCloseTo(450);
+  });
+
+  it("keeps Follow opt-in and preserves the Free zoom and calibrated Battle scale without editing map data", () => {
+    vi.useFakeTimers();
+    try {
+      const view = makeView();
+      const sled = { style: {} };
+      const map = {
+        markers: [{ id: "rival", position: { x: 150, y: 200 } }],
+        walls: [{ id: "wall" }], fogOfWar: { regions: [{ id: "fog" }] }, lightSources: [{ id: "light" }],
+      };
+      const before = structuredClone(map);
+      Object.assign(view, {
+        mapConfig: map, mapReady: true, mapImage: { naturalWidth: 1000, naturalHeight: 800 },
+        mapContainer: {
+          querySelector: () => sled, getBoundingClientRect: () => ({ width: 600, height: 420 }),
+          ownerDocument: { defaultView: null },
+        },
+      });
+      view.moveProjectionCamera(320, 210);
+      view.zoomProjectionCamera(1.25);
+      view.setCameraFollowing(true);
+      view.followProjectionCamera(410, 300);
+      expect(view.getState().camera).toMatchObject({ follow: true, targetX: 410, targetY: 300, scale: 1.25 });
+      view.moveProjectionCamera(200, 210);
+      view.followProjectionCamera(480, 300);
+      expect(view.getState().camera).toMatchObject({ follow: false, targetX: 200, targetY: 210, scale: 1.25 });
+      view.setCameraFollowing(true);
+      view.followProjectionCamera(480, 300);
+      expect(view.getState().camera).toMatchObject({ follow: true, targetX: 480, targetY: 300, scale: 1.25 });
+      view.setProjectionCameraMode("battle", 0.7);
+      view.moveProjectionCamera(230, 190);
+      view.zoomProjectionCamera(2);
+      view.fitProjectionCamera();
+      expect(view.getState().camera).toMatchObject({ follow: false, targetX: 230, targetY: 190, scale: 0.7 });
+      expect(view.isProjectionCameraCalibrated()).toBe(true);
+      view.setProjectionCameraMode("free", null);
+      view.zoomProjectionCamera(2);
+      expect(view.getState().camera.scale).toBe(2.5);
+      expect(view.getState().camera.targetX).toBeCloseTo(230);
+      expect(view.getState().camera.targetY).toBeCloseTo(190);
+      expect(view.isProjectionCameraCalibrated()).toBe(false);
+      expect(map).toEqual(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("round trips framing, rotation and calibrated target coordinates", async () => {
     const view = makeView();
     Object.assign(view, { tabletopMode: false, tabletopPanX: -45, tabletopPanY: 17, tabletopScale: 1.7, tabletopRotation: 90, tabletopTargetX: 123, tabletopTargetY: 456, tabletopTargetViewportX: 40, tabletopTargetViewportY: null });
@@ -366,7 +442,7 @@ describe("player map camera state", () => {
     await restored.setState(state, {});
     expect(restored.getState().camera).toEqual(state.camera);
   });
-  it.each(["restored framing", "manual pan", "manual rotation"])("preserves %s on the rendered map", async mode => {
+  it.each(["restored framing", "manual pan", "manual rotation", "framing in an occluded window"])("preserves %s on the rendered map", async mode => {
     vi.useFakeTimers();
     const frames: Array<() => void> = [];
     const raf = (callback: () => void) => { frames.push(callback); return frames.length; };
@@ -408,7 +484,10 @@ describe("player map camera state", () => {
       getBoundingClientRect() { return { width: 400, height: 300, left: 0, top: 0 }; }
     }
     const win = { requestAnimationFrame: raf, addEventListener: vi.fn(), removeEventListener: vi.fn(), document: null as any };
-    doc = { defaultView: win, createElement: (tag: string) => new Element(tag), addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    doc = {
+      defaultView: win, createElement: (tag: string) => new Element(tag), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      visibilityState: mode === "framing in an occluded window" ? "hidden" : "visible",
+    };
     win.document = doc;
     vi.stubGlobal("window", win);
     vi.stubGlobal("document", doc);
@@ -428,6 +507,7 @@ describe("player map camera state", () => {
       const img = container.querySelector(".dnd-player-map-image")!;
       img.complete = true;
       img.listeners.load();
+      if (mode === "framing in an occluded window") expect(transformAtReady).not.toBe("");
       while (frames.length) frames.shift()!();
       expect(transformAtReady).toBe("translate(-40px, -50px) rotate(0deg) scale(2)");
       expect(container.querySelector(".dnd-player-map-sled")!.style.transform).toBe(transformAtReady);
@@ -465,5 +545,18 @@ describe("player map camera state", () => {
     expect(view.getState().camera).toMatchObject({ tabletopMode: true, scale: 1, targetX: null });
     await view.setState({ camera: { scale: -2, panX: NaN, targetX: null } }, {});
     expect(view.getState().camera).toMatchObject({ scale: 1, panX: 0, targetX: null });
+  });
+
+  it("preserves camera mode, rotation, zoom and center while refreshing the same map image", async () => {
+    const view = makeView();
+    view.renderPlayerView = vi.fn();
+    await view.setState({ mapId: "gate", camera: {
+      follow: true, projectionMode: "battle", scale: 0.7, calibratedScale: 0.7, freeScale: 1.4,
+      targetX: 105, targetY: 220, rotation: 90,
+    } }, {});
+    view._doSwap("gate", { imageFile: "updated.png" }, "app://updated.png");
+    expect(view.getState().camera).toMatchObject({
+      follow: true, projectionMode: "battle", scale: 0.7, freeScale: 1.4, targetX: 105, targetY: 220, rotation: 90,
+    });
   });
 });

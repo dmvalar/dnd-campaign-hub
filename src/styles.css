@@ -6630,6 +6630,76 @@
   transition: transform 0.1s ease-out;
 }
 
+.dnd-map-camera-frame-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
+.dnd-map-camera-frame {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px dashed #48e2ed;
+  box-shadow: 0 0 0 1px #111b22;
+  pointer-events: none;
+}
+
+.dnd-map-camera-frame[hidden],
+.dnd-map-camera-controls[hidden] {
+  display: none;
+}
+
+.dnd-map-camera-edge {
+  position: absolute;
+  pointer-events: auto;
+  cursor: move;
+  touch-action: none;
+}
+
+.dnd-map-camera-edge.is-top,
+.dnd-map-camera-edge.is-bottom {
+  inset-inline: 0;
+  height: 12px;
+}
+
+.dnd-map-camera-edge.is-left,
+.dnd-map-camera-edge.is-right {
+  inset-block: 0;
+  width: 12px;
+}
+
+.dnd-map-camera-edge.is-top { top: -6px; }
+.dnd-map-camera-edge.is-bottom { bottom: -6px; }
+.dnd-map-camera-edge.is-left { left: -6px; }
+.dnd-map-camera-edge.is-right { right: -6px; }
+
+.dnd-map-camera-controls {
+  display: grid;
+  gap: var(--size-4-2);
+  padding: var(--size-4-2);
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.dnd-map-camera-row {
+  display: flex;
+  gap: var(--size-4-2);
+}
+
+.dnd-map-camera-row button {
+  flex: 1;
+}
+
+.dnd-map-camera-scale {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.dnd-map-camera-scale:empty {
+  display: none;
+}
+
 .dnd-map-image {
   display: block;
   width: auto;
@@ -7684,6 +7754,8 @@
               0 1px 4px rgba(0, 0, 0, 0.2),
               inset 0 1px 0 rgba(255, 255, 255, 0.05);
   min-width: 200px;
+  max-height: calc(100% - 55px);
+  overflow-y: auto;
 }
 .dnd-map-pv-dropdown.hidden {
   display: none;

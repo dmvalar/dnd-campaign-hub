@@ -44,6 +44,14 @@ export interface ProjectionState {
   onReady?: () => void;
 }
 
+export interface MapCameraTarget {
+  key: string;
+  label: string;
+  view: PlayerMapView;
+  mode: ProjectionMode;
+  screenKey?: string;
+}
+
 // ── Class ──────────────────────────────────────────────────────────────
 
 export class ProjectionManager {
@@ -66,6 +74,9 @@ export class ProjectionManager {
 
   /** Serialize view transitions on each screen, including crossfade awaits. */
   private screenOperations = new Map<string, Promise<void>>();
+  private mapCameras = new Map<string, ReturnType<PlayerMapView['getCameraState']>>();
+  private previewCameraKeys = new WeakMap<PlayerMapView, string>();
+  private previewCameraCount = 0;
   private destroyed = false;
 
   private runOnScreen(sKey: string, operation: () => Promise<void>): Promise<void> {
@@ -208,6 +219,63 @@ export class ProjectionManager {
       this.projectImpl(mapId, mapConfig, imageResourcePath, screen, mode, onReady));
   }
 
+  getMapCameraTargets(mapId: string): MapCameraTarget[] {
+    const targets: MapCameraTarget[] = [];
+    const managedViews = new Set<WorkspaceLeaf>();
+    for (const projection of this.getLiveProjections()) {
+      managedViews.add(projection.leaf);
+      const key = screenKey(projection.screen);
+      const view = projection.leaf.view as PlayerMapView;
+      if (projection.contentType !== 'map' || projection.mapId !== mapId || this.handoutLeaves.has(key)
+          || view.getMapId?.() !== mapId) continue;
+      targets.push({ key, screenKey: key, label: projection.screen.label, mode: projection.mode, view });
+    }
+    for (const view of this.plugin._playerMapViews ?? []) {
+      if (managedViews.has(view.leaf) || view.getMapId() !== mapId) continue;
+      let key = this.previewCameraKeys.get(view);
+      if (!key) {
+        key = `preview-${++this.previewCameraCount}`;
+        this.previewCameraKeys.set(view, key);
+      }
+      targets.push({ key, label: `Player View ${key.slice('preview-'.length)}`, mode: 'free', view });
+    }
+    return targets;
+  }
+
+  setMapProjectionMode(sKey: string, mapId: string, mode: ProjectionMode): Promise<void> {
+    return this.runOnScreen(sKey, async () => {
+      const target = this.getMapCameraTargets(mapId).find(entry => entry.screenKey === sKey);
+      const projection = this.activeProjections.get(sKey);
+      if (!target || !projection || target.mode === mode) return;
+      if (mode === 'battle') await this.ensureCalibration(projection.screen);
+      if (this.destroyed || this.activeProjections.get(sKey) !== projection || projection.leaf.view !== target.view
+          || this.handoutLeaves.has(sKey)) return;
+      projection.mode = mode;
+      const scale = mode === 'battle' ? this.getCalibrationScale(projection.screen, target.view.getMapConfig()) : null;
+      target.view.setProjectionCameraMode(mode, scale);
+      this._notifyChange();
+    });
+  }
+
+  async saveMapCameraCalibration(sKey: string, mapId: string, calibration: TabletopCalibration) {
+    const projection = this.activeProjections.get(sKey);
+    if (!projection) return;
+    await this.saveCalibrationForScreen(projection.screen, calibration);
+    const target = this.getMapCameraTargets(mapId).find(entry => entry.screenKey === sKey && entry.mode === 'battle');
+    if (!target) return;
+    target.view.setProjectionCameraMode('battle', this.getCalibrationScale(projection.screen, target.view.getMapConfig()));
+  }
+
+  private rememberMapCamera(sKey: string) {
+    const current = this.activeProjections.get(sKey);
+    if (!current || current.contentType !== 'map') return;
+    const view = current.leaf.view as PlayerMapView;
+    const camera = view.getMapId?.() === current.mapId ? view.getCameraBookmark?.() : undefined;
+    const covered = this.handoutReturnStates.get(sKey)?.state?.camera as typeof camera;
+    const saved = camera ?? covered;
+    if (saved) this.mapCameras.set(JSON.stringify([sKey, current.mapId]), saved);
+  }
+
   projectCombatView(screen: ScreenInfo): Promise<void> {
     return this.runOnScreen(screenKey(screen), () => this.projectCombatViewImpl(screen));
   }
@@ -272,6 +340,8 @@ export class ProjectionManager {
 
     // ── Reuse existing map projection on the SAME screen ───────────
     const existing = this.activeProjections.get(sKey);
+    this.rememberMapCamera(sKey);
+    const rememberedCamera = this.mapCameras.get(JSON.stringify([sKey, mapId]));
     if (existing && this.isProjectionAliveOnScreen(sKey)) {
       if (existing.contentType === 'map') {
         // Existing map → use seamless swap (fade-to-black + swap image)
@@ -300,10 +370,16 @@ export class ProjectionManager {
               };
               try {
                 if (this.destroyed || existing.leaf.view !== pv) { finish(); return; }
-                if (mode === 'battle') {
+                if (rememberedCamera && typeof pv.restoreCamera === 'function') {
+                  pv.restoreCamera(rememberedCamera, mode, mode === 'battle' ? this.getCalibrationScale(screen, mapConfig) : null);
+                  finish();
+                } else if (mode === 'battle') {
                   const hasCalibration = this.applyCalibration(pv, screen, mapConfig);
-                  this.autoOrientAndFit(pv, screen, !hasCalibration, finish);
+                  this.autoOrientAndFit(pv, screen, !hasCalibration, finish, () =>
+                    !this.destroyed && this.activeProjections.get(sKey) === projection && existing.leaf.view === pv);
                 } else {
+                  pv.setProjectionCameraMode?.('free', null);
+                  this.fitNewFreeCamera(pv, projection);
                   finish();
                 }
               } catch (error) {
@@ -335,13 +411,13 @@ export class ProjectionManager {
     // Crossfade when replacing visible content; direct set for fresh popouts.
     if (isManaged || reusableLeaf) {
       await this.crossfadeOnLeaf(popoutLeaf, PLAYER_MAP_VIEW_TYPE, {
-        mapId, mapConfig, imageResourcePath,
+        mapId, mapConfig, imageResourcePath, projectionMode: mode,
       });
     } else {
       await popoutLeaf.setViewState({
         type: PLAYER_MAP_VIEW_TYPE,
         active: true,
-        state: { mapId, mapConfig, imageResourcePath },
+        state: { mapId, mapConfig, imageResourcePath, projectionMode: mode },
       });
     }
 
@@ -349,6 +425,11 @@ export class ProjectionManager {
     this.clearHandoutTracking(sKey);
     const projection: ProjectionState = { leaf: popoutLeaf, screen, mapId, mode, contentType: 'map', onReady };
     this.activeProjections.set(sKey, projection);
+    const initialView = popoutLeaf.view as PlayerMapView;
+    if (rememberedCamera) {
+      initialView.restoreCamera?.(rememberedCamera, mode, mode === 'battle' ? this.getCalibrationScale(screen, mapConfig) : null);
+    }
+    const initialCameraVersion = initialView.getCameraCommandVersion?.();
 
     if (spm?.isActive()) spm.setScreenStatus(sKey, 'map');
 
@@ -366,21 +447,28 @@ export class ProjectionManager {
       if (this.destroyed || current !== projection || this.handoutLeaves.has(sKey)
           || popoutLeaf.getViewState().type !== PLAYER_MAP_VIEW_TYPE) return;
       const pv = popoutLeaf.view as PlayerMapView | undefined;
-      if (pv) {
-        if (mode === 'battle') {
+      if (pv === initialView) {
+        if (projection.mode === 'battle') {
           await this.ensureCalibration(screen);
           if (this.destroyed || this.activeProjections.get(sKey) !== current || popoutLeaf.view !== pv
               || this.handoutLeaves.has(sKey)) return;
-          const hasCalibration = this.applyCalibration(pv, screen, mapConfig);
-          this.autoOrientAndFit(pv, screen, !hasCalibration, () => {
+          const finish = () => {
             if (this.destroyed || this.activeProjections.get(sKey) !== current || popoutLeaf.view !== pv
                 || this.handoutLeaves.has(sKey)) return;
             onReady?.();
             if (typeof (pv as any).fadeInInitial === 'function') {
               (pv as any).fadeInInitial();
             }
-          });
+          };
+          if (projection.mode !== 'battle') { finish(); return; }
+          const userMoved = pv.getCameraCommandVersion?.() !== initialCameraVersion;
+          const hasCalibration = this.applyCalibration(pv, screen, mapConfig);
+          if (rememberedCamera || userMoved) finish();
+          else this.autoOrientAndFit(pv, screen, !hasCalibration, finish, () => !this.destroyed
+            && this.activeProjections.get(sKey) === current && popoutLeaf.view === pv
+            && !this.handoutLeaves.has(sKey) && projection.mode === 'battle');
         } else {
+          if (!rememberedCamera && pv.getCameraCommandVersion?.() === initialCameraVersion) this.fitNewFreeCamera(pv, projection);
           onReady?.();
           if (typeof (pv as any).fadeInInitial === 'function') {
             (pv as any).fadeInInitial();
@@ -400,6 +488,7 @@ export class ProjectionManager {
   private async projectCombatViewImpl(screen: ScreenInfo): Promise<void> {
     const sKey = screenKey(screen);
     this.pruneDeadProjections();
+    this.rememberMapCamera(sKey);
     const spm = this.plugin.sessionProjectionManager;
     const isManaged = !!(spm?.isActive() && spm.isManagedScreen(sKey));
     const managedLeaf = isManaged ? spm!.getManagedLeaf(sKey) : null;
@@ -448,6 +537,7 @@ export class ProjectionManager {
   private async projectCombatAwardsViewImpl(screen: ScreenInfo, combatState: CombatState): Promise<void> {
     const sKey = screenKey(screen);
     this.pruneDeadProjections();
+    this.rememberMapCamera(sKey);
     const spm = this.plugin.sessionProjectionManager;
     const isManaged = !!(spm?.isActive() && spm.isManagedScreen(sKey));
     const managedLeaf = isManaged ? spm!.getManagedLeaf(sKey) : null;
@@ -628,6 +718,7 @@ export class ProjectionManager {
   private async projectPursuitViewImpl(screen: ScreenInfo): Promise<void> {
     const sKey = screenKey(screen);
     this.pruneDeadProjections();
+    this.rememberMapCamera(sKey);
     const spm = this.plugin.sessionProjectionManager;
     const isManaged = !!(spm?.isActive() && spm.isManagedScreen(sKey));
     const managedLeaf = isManaged ? spm!.getManagedLeaf(sKey) : null;
@@ -702,6 +793,7 @@ export class ProjectionManager {
    */
   private async stopProjectionOnScreenImpl(sKey: string): Promise<void> {
     this.pruneDeadProjections();
+    this.rememberMapCamera(sKey);
     const proj = this.activeProjections.get(sKey);
     const handoutLeaf = this.handoutLeaves.get(sKey);
     const spm = this.plugin.sessionProjectionManager;
@@ -805,6 +897,7 @@ export class ProjectionManager {
       spm?.isActive() && spm.isManagedScreen(sKey) && spm.getManagedLeaf(sKey) !== leaf;
     for (const [sKey, proj] of this.activeProjections) {
       if (!this.isLeafAlive(proj.leaf) || isReplacedManagedLeaf(sKey, proj.leaf)) {
+        this.rememberMapCamera(sKey);
         this.activeProjections.delete(sKey);
         if (this.handoutLeaves.get(sKey) === proj.leaf) this.clearHandoutTracking(sKey);
       }
@@ -1118,30 +1211,36 @@ export class ProjectionManager {
    * If no calibration exists, falls back to the global tabletop calibration.
    * @returns true if a calibration scale was actually applied.
    */
-  private applyCalibration(pv: PlayerMapView, screen: ScreenInfo, mapConfig: any): boolean {
+  private getCalibrationScale(screen: ScreenInfo, mapConfig: any): number | null {
     const target = this.getCalibrationForScreen(screen);
     const cal: TabletopCalibration | null = target?.calibration ?? this.plugin.settings.tabletopCalibration;
-
-    if (!cal) return false;
-
-    const gridSize = mapConfig?.gridSize || 0;
-    if (gridSize <= 0) return false;
+    const gridSize = ((mapConfig?.gridSizeW || mapConfig?.gridSize || 0) + (mapConfig?.gridSizeH || mapConfig?.gridSize || 0)) / 2;
+    if (!cal || gridSize <= 0) return null;
 
     // Scale such that (gridSize * scale) CSS px == (miniBaseMm * pixelsPerMm)
     const calibratedScale = (cal.pixelsPerMm * cal.miniBaseMm) / gridSize;
-    const safeScale = Math.max(0.001, Math.min(100, calibratedScale));
+    return Math.max(0.001, Math.min(100, calibratedScale));
+  }
 
-    if (typeof (pv as any).setTabletopScale === 'function') {
-      (pv as any).setTabletopScale(safeScale);
-    } else {
-      (pv as any).tabletopScale = safeScale;
+  private applyCalibration(pv: PlayerMapView, screen: ScreenInfo, mapConfig: any): boolean {
+    const scale = this.getCalibrationScale(screen, mapConfig);
+    if (typeof pv.setProjectionCameraMode === 'function') {
+      pv.setProjectionCameraMode('battle', scale);
+    } else if (scale !== null) {
+      pv.setTabletopScale?.(scale);
     }
+    return scale !== null;
+  }
 
-    if (typeof (pv as any).syncCanvasToImage === 'function') {
-      (pv as any).syncCanvasToImage();
-    }
-
-    return true;
+  private fitNewFreeCamera(pv: PlayerMapView, projection: ProjectionState) {
+    if (typeof pv.fitProjectionCamera !== 'function') return;
+    const version = pv.getCameraCommandVersion();
+    const key = screenKey(projection.screen);
+    pv.onMapReady(() => {
+      if (!this.destroyed && this.activeProjections.get(key) === projection && projection.mode === 'free'
+          && projection.leaf.view === pv && pv.getMapId() === projection.mapId
+          && pv.getCameraCommandVersion() === version && !this.handoutLeaves.has(key)) pv.fitProjectionCamera();
+    });
   }
 
   /**
@@ -1151,11 +1250,17 @@ export class ProjectionManager {
    *
    * Waits for the player view image to load before making the decision.
    */
-  private autoOrientAndFit(pv: PlayerMapView, screen: ScreenInfo, applyFitScale: boolean, onComplete?: () => void): void {
+  private autoOrientAndFit(pv: PlayerMapView, screen: ScreenInfo, applyFitScale: boolean,
+    onComplete?: () => void, stillCurrent = () => true): void {
     let completed = false;
     const finish = () => { if (!completed) { completed = true; onComplete?.(); } };
+    const version = pv.getCameraCommandVersion?.();
 
     const tryOrient = (): boolean => {
+      if (!stillCurrent() || pv.getCameraCommandVersion?.() !== version) {
+        finish();
+        return true;
+      }
       const img: HTMLImageElement | null = (pv as any).mapImage;
       if (!img || !(img as any).complete || !img.naturalWidth || !img.naturalHeight) return false;
 

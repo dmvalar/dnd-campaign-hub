@@ -101,6 +101,43 @@ function fixture(managed = false) {
   const result = setup(managed); managers.push(result.manager); return result;
 }
 
+describe('projection camera targeting', () => {
+  it('keeps separate map bookmarks and mode changes on the chosen display', async () => {
+    const { manager, leaves, project, plugin } = fixture();
+    const portrait = { ...screen, label: 'Portrait', left: 3840, width: 1080, height: 1920 };
+    await project('A');
+    await manager.project('A', { gridSize: 50 }, 'A.png', portrait, 'free');
+    const [landscapeLeaf, portraitLeaf] = leaves;
+    const landscape = landscapeLeaf!.view;
+    const portraitView = portraitLeaf!.view;
+    const landscapeCamera = { scale: 1.6, rotation: 90, targetX: 120, targetY: 60, follow: false };
+    const portraitCamera = { scale: 2.3, rotation: 0, targetX: 80, targetY: 180, follow: true };
+    for (const [leaf, camera] of [[landscapeLeaf!, landscapeCamera], [portraitLeaf!, portraitCamera]] as const) {
+      Object.assign(leaf.view, {
+        getMapId: () => leaf.value.state?.mapId,
+        getMapConfig: () => leaf.value.state?.mapConfig,
+        getCameraBookmark: () => leaf.value.state?.mapId === 'A' ? camera : { scale: 0.5, rotation: 180 },
+        restoreCamera: vi.fn(),
+        setProjectionCameraMode: vi.fn(),
+      });
+    }
+    expect(manager.getMapCameraTargets('A').map(target => target.view)).toEqual([landscape, portraitView]);
+    plugin.settings.tabletopCalibration = { pixelsPerMm: 2, miniBaseMm: 25, monitorDiagonalInch: 27 } as any;
+    await manager.setMapProjectionMode(screenKey(portrait), 'A', 'battle');
+    expect(portraitView.setProjectionCameraMode).toHaveBeenCalledWith('battle', 1);
+    expect(landscape.setProjectionCameraMode).not.toHaveBeenCalled();
+    await manager.setMapProjectionMode(screenKey(portrait), 'A', 'free');
+    expect(portraitView.setProjectionCameraMode).toHaveBeenLastCalledWith('free', null);
+    await manager.swapMapOnScreen(key, 'B', { gridSize: 50 }, 'B.png');
+    expect(manager.getMapCameraTargets('A').map(target => target.view)).toEqual([portraitView]);
+    await manager.setMapProjectionMode(key, 'A', 'battle');
+    expect(landscape.setProjectionCameraMode).not.toHaveBeenCalledWith('battle', expect.anything());
+    await manager.swapMapOnScreen(key, 'A', { gridSize: 50 }, 'A.png');
+    expect(landscape.restoreCamera).toHaveBeenLastCalledWith(landscapeCamera, 'free', null);
+    expect(portraitView.restoreCamera).not.toHaveBeenCalled();
+  });
+});
+
 describe.each([false, true])('handout lifecycle (managed=%s)', managed => {
   it('does not restore map A after the handout was replaced by map B', async () => {
     const { manager, leaves, project, handout } = fixture(managed);

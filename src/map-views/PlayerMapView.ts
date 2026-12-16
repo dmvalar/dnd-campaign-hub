@@ -17,6 +17,8 @@ import { HexcrawlTracker } from '../hexcrawl';
 import { getTunnelWidth, getTunnelPortalRadius, drawTunnelPortal } from './tunnelUtils';
 import { WallSpatialIndex } from '../utils/WallSpatialIndex';
 import type { CombatState, Combatant } from "../combat/types";
+import type { ProjectionMode } from "../projection/ProjectionManager";
+import { fitProjectionMap, projectionCameraFrame, type ProjectionCameraFrame } from "./projectionCameraGeometry";
 
 export interface PlayerMapCameraState {
   tabletopMode: boolean;
@@ -28,6 +30,10 @@ export interface PlayerMapCameraState {
   targetY: number | null;
   targetViewportX: number | null;
   targetViewportY: number | null;
+  follow?: boolean;
+  projectionMode?: ProjectionMode;
+  freeScale?: number;
+  calibratedScale?: number | null;
 }
 
 type SightBlockingWalls = ReturnType<typeof buildSightBlockingWalls>;
@@ -116,6 +122,11 @@ export class PlayerMapView extends ItemView {
   private tabletopTargetViewportX: number | null = null;
   private tabletopTargetViewportY: number | null = null;
   private cameraCommandVersion: number = 0;
+  private cameraFollow = false;
+  private projectionMode: ProjectionMode = 'free';
+  private freeCameraScale = 1;
+  private calibratedCameraScale: number | null = null;
+  private cameraListeners = new Set<() => void>();
   private mapContainer: HTMLDivElement | null = null;
   private initiativeOverlayEl: HTMLDivElement | null = null;
   private prevInitiativeState: Map<string, { hp: number; maxHP: number; tempHP: number; ac: number; statuses: string }> = new Map();
@@ -198,23 +209,10 @@ export class PlayerMapView extends ItemView {
 
   async setState(state: any, result: any) {
     const camera = state?.camera as Partial<PlayerMapCameraState> | undefined;
-    if (camera && typeof camera === 'object') {
-      const finite = (value: unknown, fallback: number) =>
-        typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-      const nullable = (value: unknown) =>
-        typeof value === 'number' && Number.isFinite(value) ? value : null;
-      this.tabletopMode = typeof camera.tabletopMode === 'boolean' ? camera.tabletopMode : true;
-      this.tabletopPanX = finite(camera.panX, 0);
-      this.tabletopPanY = finite(camera.panY, 0);
-      this.tabletopScale = finite(camera.scale, 1) > 0 ? finite(camera.scale, 1) : 1;
-      this.tabletopRotation = finite(camera.rotation, 0);
-      this.tabletopTargetX = nullable(camera.targetX);
-      this.tabletopTargetY = nullable(camera.targetY);
-      this.tabletopTargetViewportX = nullable(camera.targetViewportX);
-      this.tabletopTargetViewportY = nullable(camera.targetViewportY);
-      this.syncCanvasToImage?.();
-      this.applyTabletopTransform();
+    if (state.projectionMode === 'battle' || state.projectionMode === 'free') {
+      this.projectionMode = state.projectionMode;
     }
+    if (camera && typeof camera === 'object') this.restoreCamera(camera);
     if (state.mapConfig) {
       this.mapConfig = state.mapConfig;
     }
@@ -223,16 +221,38 @@ export class PlayerMapView extends ItemView {
     }
     if (state.mapId) {
       this.mapId = state.mapId;
-    } else {
     }
     await super.setState(state, result);
-    // Render only if onOpen has already fired (container exists) and we
-    // haven't rendered yet.  If onOpen hasn't run, it will trigger the
-    // render itself, avoiding a double image load.
+    // Render only if onOpen has already fired (container exists).
     if (this.mapConfig && !this._pvRendered && this.containerEl.children[1]) {
       this._pvRendered = true;
       this.renderPlayerView();
     }
+  }
+
+  restoreCamera(camera: Partial<PlayerMapCameraState>, mode?: ProjectionMode, calibratedScale?: number | null) {
+    const finite = (value: unknown, fallback: number) =>
+      typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+    const nullable = (value: unknown) =>
+      typeof value === 'number' && Number.isFinite(value) ? value : null;
+    this.tabletopMode = typeof camera.tabletopMode === 'boolean' ? camera.tabletopMode : true;
+    this.tabletopPanX = finite(camera.panX, 0);
+    this.tabletopPanY = finite(camera.panY, 0);
+    this.tabletopScale = finite(camera.scale, 1) > 0 ? finite(camera.scale, 1) : 1;
+    this.tabletopRotation = finite(camera.rotation, 0);
+    this.tabletopTargetX = nullable(camera.targetX);
+    this.tabletopTargetY = nullable(camera.targetY);
+    this.tabletopTargetViewportX = nullable(camera.targetViewportX);
+    this.tabletopTargetViewportY = nullable(camera.targetViewportY);
+    this.cameraFollow = camera.follow === true;
+    this.projectionMode = mode ?? camera.projectionMode ?? this.projectionMode;
+    this.freeCameraScale = Math.max(0.001, finite(camera.freeScale, this.tabletopScale));
+    this.calibratedCameraScale = this.projectionMode === 'battle'
+      ? calibratedScale === undefined ? nullable(camera.calibratedScale) : calibratedScale : null;
+    if (mode) this.tabletopScale = mode === 'free' ? this.freeCameraScale : this.calibratedCameraScale ?? this.tabletopScale;
+    this.cameraCommandVersion++;
+    this.syncCanvasToImage?.();
+    this.applyTabletopTransform();
   }
 
   getState() {
@@ -240,14 +260,104 @@ export class PlayerMapView extends ItemView {
       mapConfig: this.mapConfig,
       imageResourcePath: this.imageResourcePath,
       mapId: this.mapId,
-      camera: {
-        tabletopMode: this.tabletopMode,
-        panX: this.tabletopPanX, panY: this.tabletopPanY,
-        scale: this.tabletopScale, rotation: this.tabletopRotation,
-        targetX: this.tabletopTargetX, targetY: this.tabletopTargetY,
-        targetViewportX: this.tabletopTargetViewportX, targetViewportY: this.tabletopTargetViewportY,
-      } satisfies PlayerMapCameraState
+      camera: this.getCameraState(),
     };
+  }
+
+  getCameraState(): PlayerMapCameraState {
+    return {
+      tabletopMode: this.tabletopMode,
+      panX: this.tabletopPanX, panY: this.tabletopPanY,
+      scale: this.tabletopScale, rotation: this.tabletopRotation,
+      targetX: this.tabletopTargetX, targetY: this.tabletopTargetY,
+      targetViewportX: this.tabletopTargetViewportX, targetViewportY: this.tabletopTargetViewportY,
+      follow: this.cameraFollow, projectionMode: this.projectionMode,
+      freeScale: this.projectionMode === 'free' ? this.tabletopScale : this.freeCameraScale,
+      calibratedScale: this.calibratedCameraScale,
+    };
+  }
+
+  setProjectionCameraMode(mode: ProjectionMode, calibration: number | null) {
+    const camera = this.getCameraBookmark();
+    this.stopCameraAnimation();
+    this.restoreCamera(camera, mode, calibration);
+  }
+
+  getCameraBookmark(): PlayerMapCameraState {
+    const state = this.getCameraState();
+    const frame = this.getProjectionCameraFrame();
+    return frame ? { ...state, targetX: frame.center.x, targetY: frame.center.y, targetViewportX: null, targetViewportY: null } : state;
+  }
+  getProjectionCameraMode(): ProjectionMode { return this.projectionMode; }
+  isProjectionCameraCalibrated(): boolean { return this.calibratedCameraScale !== null; }
+  isCameraFollowing(): boolean { return this.cameraFollow; }
+  isCameraAnimating(): boolean { return this._smoothPanTimer !== null; }
+
+  setCameraFollowing(follow: boolean) {
+    const inFlight = !follow && this.isCameraAnimating() ? this.getProjectionCameraFrame() : null;
+    this.cameraFollow = follow;
+    if (!follow) this.stopCameraAnimation();
+    this.cameraCommandVersion++;
+    if (inFlight) this.setTabletopPanFromImageCoords(inFlight.center.x, inFlight.center.y);
+    else this.notifyCameraChange();
+  }
+
+  onCameraChange(listener: () => void): () => void {
+    this.cameraListeners.add(listener);
+    return () => this.cameraListeners.delete(listener);
+  }
+
+  private notifyCameraChange() {
+    for (const listener of this.cameraListeners) listener();
+  }
+
+  getProjectionCameraFrame(): ProjectionCameraFrame | null {
+    const container = this.mapContainer;
+    if (!container || !this.mapReady || !this.tabletopMode) return null;
+    const { width, height } = container.getBoundingClientRect();
+    if (width <= 0 || height <= 0) return null;
+    const transform = {
+      panX: this.tabletopPanX, panY: this.tabletopPanY, scale: this.tabletopScale, rotation: this.tabletopRotation,
+    };
+    if (this.isCameraAnimating()) {
+      const sled = container.querySelector('.dnd-player-map-sled');
+      const css = sled && container.ownerDocument.defaultView?.getComputedStyle(sled).transform;
+      const matrix = css?.startsWith('matrix(') ? css.slice(7, -1).split(',').map(Number) : [];
+      if (matrix.length === 6 && matrix.every(Number.isFinite)) {
+        const [a, b, , , x, y] = matrix;
+        Object.assign(transform, { panX: x, panY: y, scale: Math.hypot(a!, b!), rotation: Math.atan2(b!, a!) * 180 / Math.PI });
+      }
+    }
+    return projectionCameraFrame({ width, height }, transform);
+  }
+
+  moveProjectionCamera(x: number, y: number) {
+    this.setCameraFollowing(false);
+    this.setTabletopPanFromImageCoords(x, y);
+  }
+
+  zoomProjectionCamera(factor: number) {
+    const frame = this.getProjectionCameraFrame();
+    if (!frame || this.projectionMode !== 'free') return;
+    this.setCameraFollowing(false);
+    this.tabletopScale = Math.max(0.001, Math.min(100, this.tabletopScale * factor));
+    this.setTabletopPanFromImageCoords(frame.center.x, frame.center.y);
+  }
+
+  fitProjectionCamera() {
+    const image = this.mapImage;
+    if (this.projectionMode !== 'free' || !image?.naturalWidth || !image.naturalHeight) return;
+    this.setCameraFollowing(false);
+    this.tabletopScale = fitProjectionMap(this.getViewportSize(), { width: image.naturalWidth, height: image.naturalHeight }, this.tabletopRotation);
+    this.setTabletopPanFromImageCoords(image.naturalWidth / 2, image.naturalHeight / 2);
+  }
+
+  rotateProjectionCamera(degrees: number) {
+    const frame = this.getProjectionCameraFrame();
+    if (!frame) return;
+    this.setCameraFollowing(false);
+    this.tabletopRotation = (this.tabletopRotation + degrees + 360) % 360;
+    this.setTabletopPanFromImageCoords(frame.center.x, frame.center.y);
   }
 
   /**
@@ -426,6 +536,8 @@ export class PlayerMapView extends ItemView {
    * Internal: perform the actual map swap (called after fade-out).
    */
   private _doSwap(newMapId: string, newMapConfig: any, newImageResourcePath: string) {
+    const sameMapCamera = newMapId === this.mapId ? this.getCameraBookmark() : undefined;
+    this.cameraCommandVersion++;
     // Cancel flicker loop before tearing down DOM
     if (this._pvFlickerFrameId !== null) {
       (this._pvFlickerWin || window).cancelAnimationFrame(this._pvFlickerFrameId);
@@ -445,6 +557,10 @@ export class PlayerMapView extends ItemView {
       (this as any)._fullscreenChangeHandler = null;
     }
 
+    this.stopCameraAnimation();
+    this.cameraFollow = false;
+    this.freeCameraScale = 1;
+    this.calibratedCameraScale = null;
     // Update identity
     this.mapId = newMapId;
     this.mapConfig = newMapConfig;
@@ -471,6 +587,7 @@ export class PlayerMapView extends ItemView {
     this.tabletopTargetY = null;
     this.tabletopTargetViewportX = null;
     this.tabletopTargetViewportY = null;
+    if (sameMapCamera) this.restoreCamera(sameMapCamera);
 
     // Re-render with the new map — renderPlayerView() calls container.empty()
     // which safely removes old DOM elements. _pvRendered is kept true so
@@ -996,109 +1113,24 @@ export class PlayerMapView extends ItemView {
   /** Timer id for removing the CSS transition after animation completes. */
   private _smoothPanTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /**
-   * Smoothly animate the viewport from its current position to center on
-   * the given image coordinate. Uses a CSS transition on the sled element
-   * so the browser handles the interpolation natively — no manual math.
-   */
-  smoothPanToImageCoords(centerX: number, centerY: number, durationMs: number = 600) {
-    this.clearMapFadeOverlays();
-
-    if (!this.mapContainer || !this.mapImage) {
-      this.setTabletopPanFromImageCoords(centerX, centerY);
-      return;
-    }
-    const sled = this.mapContainer.querySelector('.dnd-player-map-sled') as HTMLElement;
-    if (!sled) {
-      this.setTabletopPanFromImageCoords(centerX, centerY);
-      return;
-    }
-
-    // Clear any pending cleanup from a previous smooth pan
-    if (this._smoothPanTimer !== null) {
-      clearTimeout(this._smoothPanTimer);
-      this._smoothPanTimer = null;
-    }
-
-    // Enable CSS transition on the sled, then set the new target
-    sled.style.transition = `transform ${durationMs}ms cubic-bezier(0.33, 1, 0.68, 1)`;
-    this.setTabletopPanFromImageCoords(centerX, centerY);
-
-    // Remove the transition property after animation completes so it
-    // doesn't interfere with other transform updates (GM drag, sync, etc.)
-    this._smoothPanTimer = setTimeout(() => {
-      sled.style.transition = '';
-      this._smoothPanTimer = null;
-    }, durationMs + 50);
+  private stopCameraAnimation() {
+    if (this._smoothPanTimer === null) return;
+    clearTimeout(this._smoothPanTimer);
+    this._smoothPanTimer = null;
+    const sled = this.mapContainer?.querySelector<HTMLElement>('.dnd-player-map-sled');
+    if (sled) sled.style.transition = '';
   }
 
-  /**
-   * Smoothly animate the viewport to center on the given image coordinate
-   * AND change the zoom level simultaneously. Uses a CSS transition on
-   * the sled element so the browser interpolates both translate and scale
-   * in a single smooth animation.
-   */
-  smoothPanAndZoomTo(centerX: number, centerY: number, scale: number, durationMs: number = 600) {
-    this.clearMapFadeOverlays();
-
-    if (!this.mapContainer || !this.mapImage) {
-      this.tabletopScale = scale || 1;
-      this.setTabletopPanFromImageCoords(centerX, centerY);
-      return;
+  followProjectionCamera(x: number, y: number, viewportPoint?: { x: number; y: number }) {
+    if (!this.cameraFollow) return;
+    const sled = this.mapContainer?.querySelector<HTMLElement>('.dnd-player-map-sled');
+    this.stopCameraAnimation();
+    if (sled && this.mapReady) {
+      sled.style.transition = 'transform 600ms cubic-bezier(0.33, 1, 0.68, 1)';
+      this._smoothPanTimer = setTimeout(() => this.stopCameraAnimation(), 650);
     }
-    const sled = this.mapContainer.querySelector('.dnd-player-map-sled') as HTMLElement;
-    if (!sled) {
-      this.tabletopScale = scale || 1;
-      this.setTabletopPanFromImageCoords(centerX, centerY);
-      return;
-    }
-
-    // Clear any pending cleanup from a previous smooth pan/zoom
-    if (this._smoothPanTimer !== null) {
-      clearTimeout(this._smoothPanTimer);
-      this._smoothPanTimer = null;
-    }
-
-    // Enable CSS transition, then update both scale and pan target
-    sled.style.transition = `transform ${durationMs}ms cubic-bezier(0.33, 1, 0.68, 1)`;
-    this.tabletopScale = scale || 1;
-    this.setTabletopPanFromImageCoords(centerX, centerY);
-
-    // Remove the transition property after animation completes
-    this._smoothPanTimer = setTimeout(() => {
-      sled.style.transition = '';
-      this._smoothPanTimer = null;
-    }, durationMs + 50);
-  }
-
-  smoothPanAndZoomToViewportPoint(centerX: number, centerY: number, scale: number, viewportX: number, viewportY: number, durationMs: number = 600) {
-    this.clearMapFadeOverlays();
-
-    if (!this.mapContainer || !this.mapImage) {
-      this.tabletopScale = scale || 1;
-      this.setTabletopPanFromImageCoordsAtViewportPoint(centerX, centerY, viewportX, viewportY);
-      return;
-    }
-    const sled = this.mapContainer.querySelector('.dnd-player-map-sled') as HTMLElement;
-    if (!sled) {
-      this.tabletopScale = scale || 1;
-      this.setTabletopPanFromImageCoordsAtViewportPoint(centerX, centerY, viewportX, viewportY);
-      return;
-    }
-
-    if (this._smoothPanTimer !== null) {
-      clearTimeout(this._smoothPanTimer);
-      this._smoothPanTimer = null;
-    }
-
-    sled.style.transition = `transform ${durationMs}ms cubic-bezier(0.33, 1, 0.68, 1)`;
-    this.tabletopScale = scale || 1;
-    this.setTabletopPanFromImageCoordsAtViewportPoint(centerX, centerY, viewportX, viewportY);
-
-    this._smoothPanTimer = setTimeout(() => {
-      sled.style.transition = '';
-      this._smoothPanTimer = null;
-    }, durationMs + 50);
+    if (viewportPoint) this.setTabletopPanFromImageCoordsAtViewportPoint(x, y, viewportPoint.x, viewportPoint.y);
+    else this.setTabletopPanFromImageCoords(x, y);
   }
 
   /** Get the viewport dimensions for external callers (e.g. auto-pan). */
@@ -1139,7 +1171,7 @@ export class PlayerMapView extends ItemView {
    */
   setTabletopScale(scale: number) {
     this.cameraCommandVersion++;
-    this.tabletopScale = scale || 1;
+    this.tabletopScale = this.calibratedCameraScale ?? (scale || 1);
     this.applyTabletopTransform();
   }
 
@@ -1154,7 +1186,6 @@ export class PlayerMapView extends ItemView {
     // Tabletop mode is always enforced on the player view. Ignore requests
     // to disable; keep behavior idempotent for callers.
     this.tabletopMode = true;
-    this.syncGmViewRectVisibility();
     if (this.syncCanvasToImage) this.syncCanvasToImage();
     this.applyTabletopTransform();
   }
@@ -1221,7 +1252,7 @@ export class PlayerMapView extends ItemView {
     }
 
     // Clamp based on rotated bbox in SCREEN space
-    this.clampTabletopPan();
+    if (this.tabletopTargetX === null || this.tabletopTargetY === null) this.clampTabletopPan();
 
     sled.style.transformOrigin = '0 0';
     sled.style.left = '0px';
@@ -1229,6 +1260,7 @@ export class PlayerMapView extends ItemView {
 
     // Apply scale in the transform along with rotation and translation
     sled.style.transform = `translate(${this.tabletopPanX}px, ${this.tabletopPanY}px) rotate(${deg}deg) scale(${s})`;
+    this.notifyCameraChange();
   }
 
   private clampTabletopPan() {
@@ -1290,56 +1322,6 @@ export class PlayerMapView extends ItemView {
       // Allow free vertical panning as well.
     }
 
-  }
-
-  /**
-   * Sync GM view rect visibility based on tabletop mode state.
-   * Shows rect when this player view is in tabletop mode, hides when exiting.
-   */
-  syncGmViewRectVisibility() {
-    try {
-      // Find GM map viewport(s) and trigger redraw
-      const leaves = this.plugin.app.workspace.getLeavesOfType('markdown');
-      leaves.forEach((leaf: any) => {
-        try {
-          const viewportEl = leaf.view?.containerEl?.querySelector('.dnd-map-viewport');
-          if (viewportEl) {
-            const gmRect = (this.plugin as any)._gmViewRect;
-            if (this.tabletopMode) {
-              // Entering tabletop mode - ensure rect exists and is visible
-              if (!gmRect || !gmRect.w || !gmRect.h) {
-                // Create initial rect if none exists
-                const rect = {
-                  x: 0,
-                  y: 0,
-                  w: 800,
-                  h: 600
-                };
-                try { (viewportEl as any)._gmViewRect = rect; } catch (e) { }
-                try { (this.plugin as any)._gmViewRect = rect; } catch (e) { }
-              }
-            } else {
-              // Exiting tabletop mode - check if any other player views are still in tabletop mode
-              let anyTabletopActive = false;
-              if ((this.plugin as any)._playerMapViews) {
-                (this.plugin as any)._playerMapViews.forEach((pv: any) => {
-                  if (pv !== this && pv.tabletopMode) {
-                    anyTabletopActive = true;
-                  }
-                });
-              }
-              // If no other views in tabletop mode, hide the rect
-              if (!anyTabletopActive && gmRect) {
-                try { delete (viewportEl as any)._gmViewRect; } catch (e) { }
-                try { delete (this.plugin as any)._gmViewRect; } catch (e) { }
-              }
-            }
-            // Trigger redraw
-            viewportEl.dispatchEvent(new CustomEvent('gm-rect-updated'));
-          }
-        } catch (e) { }
-      });
-    } catch (e) { }
   }
 
   async onOpen() {
@@ -1671,14 +1653,6 @@ export class PlayerMapView extends ItemView {
           // Expose sync helper so GM-side code can ask the player view to refresh layout
           try { this.syncCanvasToImage = syncCanvasToImage; } catch (e) { }
 
-            // If a GM-side view rect exists on the plugin, update its scaled pixel bounds so redrawAnnotations can draw it
-            try {
-              const gmRect = (this.plugin as any)._gmViewRect;
-              if (gmRect) {
-                (gmRect as any).__scaledW = img.naturalWidth * this.tabletopScale;
-                (gmRect as any).__scaledH = img.naturalHeight * this.tabletopScale;
-              }
-            } catch {}
         } else {
           // Normal mode: fit to screen
           img.style.maxWidth = '100%';
@@ -1717,7 +1691,7 @@ export class PlayerMapView extends ItemView {
     mapContainer.addEventListener('mousedown', (e: MouseEvent) => {
       if (!this.tabletopMode) return;
       isPanning = true;
-      this.cameraCommandVersion++;
+      this.setCameraFollowing(false);
       // If GM previously requested a specific image top-left, clear it - manual pan takes precedence
       this.tabletopTargetX = null;
       this.tabletopTargetY = null;
@@ -1746,48 +1720,6 @@ export class PlayerMapView extends ItemView {
         isPanning = false;
         mapContainer.style.cursor = this.tabletopMode ? 'grab' : '';
         
-        // Bidirectional sync: report current top-left image coords back to GM
-        if (this.tabletopMode && this.tabletopScale > 0) {
-          // Convert current pan back to image coords accounting for rotation
-          const s = this.tabletopScale || 1;
-          const deg = this.tabletopRotation || 0;
-          const t = (deg * Math.PI) / 180;
-          const c = Math.cos(t);
-          const sn = Math.sin(t);
-
-          // v = -pan
-          const vx = -this.tabletopPanX;
-          const vy = -this.tabletopPanY;
-
-          // [x;y] = R^-1 * v / s  where R^-1 = [ c  sn; -sn  c ]
-          const imageX = Math.round((c * vx + sn * vy) / s);
-          const imageY = Math.round((-sn * vx + c * vy) / s);
-          
-          // Update GM rect position and trigger redraw
-          try {
-            const gmRect = (this.plugin as any)._gmViewRect;
-            if (gmRect) {
-              gmRect.x = Math.max(0, imageX);
-              gmRect.y = Math.max(0, imageY);
-              
-              // Find GM map view and trigger its redraw
-              const leaves = this.plugin.app.workspace.getLeavesOfType('markdown');
-              leaves.forEach((leaf: any) => {
-                try {
-                  const viewportEl = leaf.view?.containerEl?.querySelector('.dnd-map-viewport');
-                  if (viewportEl && (viewportEl as any)._syncPlayerView) {
-                    // Find the annotation canvas and redraw
-                    const canvas = viewportEl.querySelector('.dnd-map-annotation-canvas') as HTMLCanvasElement;
-                    if (canvas) {
-                      // Trigger redraw by dispatching a custom event
-                      viewportEl.dispatchEvent(new CustomEvent('gm-rect-updated'));
-                    }
-                  }
-                } catch (e) { }
-              });
-            }
-          } catch (e) { }
-        }
       }
     };
     mapContainer.addEventListener('mouseup', stopPan);
@@ -1813,8 +1745,6 @@ export class PlayerMapView extends ItemView {
         this.tabletopPanX = 0;
         this.tabletopPanY = 0;
       }
-      // Sync GM view rect visibility based on tabletop mode state
-      this.syncGmViewRectVisibility();
       // Call sync immediately for tabletop mode (dimensions are explicit),
       // then defer for normal mode where layout needs to settle
       syncCanvasToImage();
@@ -1837,15 +1767,24 @@ export class PlayerMapView extends ItemView {
       mediaReadyScheduled = true;
       canvas.width = (img as any).naturalWidth * this._canvasScale;
       canvas.height = (img as any).naturalHeight * this._canvasScale;
-      // Defer one frame so media has been laid out, then sync position
-      const ownerWindow = img.ownerDocument?.defaultView || window;
-      ownerWindow.requestAnimationFrame(() => {
-        if (this.mapImage !== img) return;
+      const finish = () => {
+        if (this.mapImage !== img || this.mapReady) return;
         syncCanvasToImage();
         this.mapReady = true;
+        this.notifyCameraChange();
         const callbacks = this.mapReadyCallbacks.splice(0);
         callbacks.forEach(callback => callback());
-      });
+      };
+      // An occluded popout can have a valid layout while its animation frames
+      // are suspended. Install its camera so it is framed when shown again.
+      if (img.ownerDocument.visibilityState === 'hidden') finish();
+      else {
+        const fallback = setTimeout(finish, 150);
+        (img.ownerDocument.defaultView ?? window).requestAnimationFrame(() => {
+          clearTimeout(fallback);
+          finish();
+        });
+      }
     };
     if (isVideo) {
       img.addEventListener('loadeddata', onPlayerMediaReady, { once: true });
@@ -4486,6 +4425,7 @@ export class PlayerMapView extends ItemView {
   }
 
   async onClose() {
+    this.stopCameraAnimation();
     // Cancel flicker animation loop (use correct window context for popout windows)
     if (this._pvFlickerFrameId !== null) {
       (this._pvFlickerWin || window).cancelAnimationFrame(this._pvFlickerFrameId);
@@ -4501,6 +4441,9 @@ export class PlayerMapView extends ItemView {
     if (this.plugin._playerMapViews) {
       this.plugin._playerMapViews.delete(this as any);
     }
+    this.mapReady = false;
+    this.notifyCameraChange();
+    this.cameraListeners.clear();
     
     // Clean up fullscreen event listener
     if ((this as any)._fullscreenChangeHandler) {

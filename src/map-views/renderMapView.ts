@@ -1,3 +1,5 @@
+import { ProjectionCameraControls } from "./ProjectionCameraControls";
+import type { PlayerMapView } from "./PlayerMapView";
 import { App, MarkdownRenderChild, MarkdownRenderer, Menu, Modal, Notice, Setting, TFile, TFolder, WorkspaceLeaf, requestUrl } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { resolveEncounterPartyMembers } from "../encounter/renderEncounterView";
@@ -271,6 +273,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			if (savedData.templateSourceId !== undefined) config.templateSourceId = savedData.templateSourceId;
 			if (savedData.templateSourceName !== undefined) config.templateSourceName = savedData.templateSourceName;
 			if (savedData.templateSyncedAt !== undefined) config.templateSyncedAt = savedData.templateSyncedAt;
+			if (savedData.lastModified !== undefined) config.lastModified = savedData.lastModified;
 			
 			// Ensure grid offset defaults
 			if (config.gridOffsetX === undefined) config.gridOffsetX = 0;
@@ -374,11 +377,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		type BackgroundEditView = 'all' | 'walls' | 'lights' | 'fog' | 'elevation' | 'difficult-terrain' | 'env-assets';
 		let backgroundEditView: BackgroundEditView = 'all';
 		let selectedColor = '#ff0000';
-      // GM player-view rect drag state
-      let gmDragStart: { x: number; y: number } | null = null;
-      let gmDragCurrent: { x: number; y: number } | null = null;
-      let isDraggingGmRect = false;
-      let isMovingGmRect = false; // True when dragging existing rect to move it
 		let selectedMarkerId: string | null = null; // Currently selected marker from library
 		let draggingMarkerIndex = -1; // Index of marker being dragged (-1 = none)
 		let dragOffsetX = 0;
@@ -624,7 +622,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			let selectedVisionTokenId: string | null = null;
 			// Auto-pan: when enabled, the projected player view auto-centers on
 			// the selected vision token (or fits all player tokens).
-			let _autoPanEnabled = false;
 			let _autoPanDebounce: ReturnType<typeof setTimeout> | null = null;
 			let _autoPanGeneration = 0;
 			// Wall drag state
@@ -1860,16 +1857,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					: { start: rotated, end: hinge };
 			};
 
-			// Helper function to calculate bounding size of rotated rectangle
-			const getRotatedRectBoundingSize = (rect: any): { w: number; h: number } => {
-				const deg = (rect.rotation || 0);
-				const t = (deg * Math.PI) / 180;
-				const ca = Math.abs(Math.cos(t));
-				const sa = Math.abs(Math.sin(t));
-				const w = ca * rect.w + sa * rect.h;
-				const h = sa * rect.w + ca * rect.h;
-				return { w, h };
-			};
 			// Dynamic Lighting sources state
 			let selectedLightSource: LightSourceType = 'torch';
 			if (!config.lightSources) config.lightSources = [];
@@ -3526,48 +3513,12 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		pvFsBtn.innerHTML = '🖵 Toggle Fullscreen';
 		pvFsBtn.addEventListener('click', () => {
 			pvDropdown.addClass('hidden');
-			if ((plugin as any)._playerMapViews) {
-				const mapId = config.mapId || resourcePath;
-				(plugin as any)._playerMapViews.forEach((pv: any) => {
-					if ((pv as any).mapId !== mapId) return;
-					try { if (typeof pv.toggleFullscreen === 'function') pv.toggleFullscreen(); } catch (e) {}
-				});
-			}
+			cameraControls?.getSelectedTarget()?.view.toggleFullscreen();
 		});
 
-		// -- View Mode (GM rect drag) --
-		const pvViewModeBtn = pvDropdown.createEl('button', { cls: 'dnd-map-pv-dropdown-item' });
-		pvViewModeBtn.innerHTML = '🔲 View Mode';
-		pvViewModeBtn.addEventListener('click', () => {
-			pvDropdown.addClass('hidden');
-			if (typeof setActiveTool === 'function') {
-				setActiveTool('player-view');
-			}
-		});
+		let cameraControls: ProjectionCameraControls | undefined;
 
 		pvDropdown.createDiv({ cls: 'dnd-map-pv-dropdown-label', text: 'Display' });
-		const pvAutoPanBtn = pvDropdown.createEl('button', {
-			cls: 'dnd-map-pv-toggle-item',
-			attr: {
-				title: 'Auto-pan: keep the projected player view centered on the selected token(s)',
-				type: 'button',
-			},
-		});
-		pvAutoPanBtn.createEl('span', { text: 'Auto-Pan', cls: 'dnd-map-pv-toggle-label' });
-		pvAutoPanBtn.createEl('span', { cls: 'dnd-map-pv-toggle-switch' });
-		const updateAutoPanBtnState = () => {
-			pvAutoPanBtn.toggleClass('active', _autoPanEnabled);
-		};
-		updateAutoPanBtnState();
-		pvAutoPanBtn.addEventListener('click', (e) => {
-			e.stopPropagation();
-			_autoPanEnabled = !_autoPanEnabled;
-			updateAutoPanBtnState();
-			if (_autoPanEnabled) {
-				_applyAutoPan();
-			}
-		});
-
 		const pvInitiativeOverlayBtn = pvDropdown.createEl('button', {
 			cls: 'dnd-map-pv-toggle-item',
 			attr: {
@@ -3653,36 +3604,21 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		// -- Separator --
 		const pvSep = pvDropdown.createDiv({ cls: 'dnd-map-pv-dropdown-sep' });
 
-		// -- Calibrate --
-		const pvCalBtn = pvDropdown.createEl('button', { cls: 'dnd-map-pv-dropdown-item' });
-		pvCalBtn.innerHTML = '🎯 Calibrate';
+		const pvCalBtn = pvDropdown.createEl('button', { cls: 'dnd-map-pv-dropdown-item', text: 'Calibrate displays…' });
 		pvCalBtn.addEventListener('click', () => {
 			pvDropdown.addClass('hidden');
-			new TabletopCalibrationModal(plugin.app, plugin, window, () => {
-				try {
-					if ((plugin as any)._playerMapViews) {
-						const mapId = config.mapId || resourcePath;
-						(plugin as any)._playerMapViews.forEach((pv: any) => {
-							if ((pv as any).mapId !== mapId) return;
-							try {
-								const cal = plugin.settings.tabletopCalibration;
-								const gridSize = ((config?.gridSizeW || config?.gridSize || 0) + (config?.gridSizeH || config?.gridSize || 0)) / 2;
-								if (cal && gridSize > 0) {
-									const calibratedScale = (cal.pixelsPerMm * cal.miniBaseMm) / gridSize;
-									const safeScale = Math.max(0.001, Math.min(100, calibratedScale));
-									if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(safeScale as number);
-									else pv.tabletopScale = safeScale;
-									if (typeof pv.syncCanvasToImage === 'function') pv.syncCanvasToImage();
-								}
-							} catch (e) {}
-						});
-					}
-				} catch (e) {}
+			const target = cameraControls?.getSelectedTarget();
+			const playerWindow = target?.view.containerEl.ownerDocument.defaultView;
+			new TabletopCalibrationModal(plugin.app, plugin, playerWindow ?? viewport.ownerDocument.defaultView ?? window, calibration => {
+				if (target?.screenKey) void plugin.projectionManager?.saveMapCameraCalibration(target.screenKey, config.mapId || resourcePath, calibration)
+					.catch(error => new Notice(error instanceof Error ? error.message : String(error)));
 			}).open();
 		});
 
 		// -- Helpers for projection mode buttons --
 		const buildMapPayload = () => ({
+			mapId: config.mapId || resourcePath, imageFile: config.imageFile,
+			dimensions: config.dimensions, lastModified: config.lastModified, templateSyncedAt: config.templateSyncedAt,
 			markers: config.markers, drawings: config.drawings,
 			highlights: config.highlights, aoeEffects: config.aoeEffects,
 			fogOfWar: config.fogOfWar, walls: config.walls,
@@ -3724,17 +3660,20 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 
 			const mapId = config.mapId || resourcePath;
 			const payload = buildMapPayload();
-			const centerPlayersWhenReady = () => _applyAutoPan(true);
+			const projectTo = (screen: (typeof screens)[number]) => pm.project(mapId, payload, resourcePath, screen, mode, () => {
+				const target = pm.getMapCameraTargets(mapId).find(entry => entry.screenKey === screenKey(screen));
+				if (target) _applyAutoPan(true, target.view);
+			});
 
 			// Single screen: project directly (skip menu)
 			// Single available screen & no multi-screen API: project directly
 			if (available.length === 1 && switchable.length === 0 && !isMultiScreenSupported()) {
-				await pm.project(mapId, payload, resourcePath, available[0]!, mode, centerPlayersWhenReady);
+				await projectTo(available[0]!);
 				return;
 			}
 			// Only a switchable screen and nothing else available
 			if (available.length === 0 && switchable.length === 1 && !isMultiScreenSupported()) {
-				await pm.project(mapId, payload, resourcePath, switchable[0]!, mode, centerPlayersWhenReady);
+				await projectTo(switchable[0]!);
 				return;
 			}
 
@@ -3745,7 +3684,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				menu.addItem((item) => {
 					item.setTitle(label);
 					item.onClick(async () => {
-						await pm.project(mapId, payload, resourcePath, screen, mode, centerPlayersWhenReady);
+						await projectTo(screen);
 					});
 				});
 			}
@@ -3754,7 +3693,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				menu.addItem((item) => {
 					item.setTitle(`🔄 Switch ${screen.label} (Combat → Map)`);
 					item.onClick(async () => {
-						await pm.project(mapId, payload, resourcePath, screen, mode, centerPlayersWhenReady);
+						await projectTo(screen);
 					});
 				});
 			}
@@ -3800,8 +3739,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			pvProjActions.createDiv({ cls: 'dnd-map-pv-dropdown-sep' });
 
 			// Find projection of THIS map (if any)
-			const thisMapProj = pm.getProjectionForMap(currentMapId);
-
 			const mapPayload = buildMapPayload();
 
 			// A handout temporarily replaces the primary projection view. Offer a
@@ -3866,24 +3803,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			const pm = plugin.projectionManager;
 			const currentMapId = config.mapId || resourcePath;
 			const thisMapProj = pm?.getProjectionForMap(currentMapId);
-			const projMode = thisMapProj?.state?.mode;
-
-			// Hide "Open Player View" if this map is already projected
 			pvOpenBtn.toggleClass('hidden', !!thisMapProj);
-
-			// Hide project buttons when this map is already projected
-			pvBattleBtn.toggleClass('hidden', !!thisMapProj);
-			pvFreeBtn.toggleClass('hidden', !!thisMapProj);
-
-			// View Mode: only available when projecting in Free Mode
-			// (no projection → show for local PV use; Battle → hidden)
-			const showViewMode = !thisMapProj || projMode === 'free';
-			pvViewModeBtn.toggleClass('hidden', !showViewMode);
-
-			// Calibrate: relevant for Battle Mode or no projection
-			const showCalibrate = !thisMapProj || projMode === 'battle';
-			pvCalBtn.toggleClass('hidden', !showCalibrate);
-			updateAutoPanBtnState();
+			cameraControls?.refreshTargets();
 			updateInitiativeOverlayBtnState();
 			updateInitiativeSizeBtnState();
 			updateEncounterStatus();
@@ -3909,12 +3830,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			}
 		});
 		
-		// ── Auto-Pan: compute target viewport and smoothly animate PV ─────
-		// When enabled, this function determines the center point and zoom
-		// level for the projected player view based on the current vision
-		// selection (single token or all players). It uses a "tactical
-		// awareness" radius for single tokens (enough map to make decisions)
-		// and a bounding-box fit for multiple tokens.
+		// Retain the existing vision-aware follow target and leave each display's zoom intact.
 		const _cancelPendingAutoPan = () => {
 			_autoPanGeneration++;
 			if (_autoPanDebounce !== null) {
@@ -3923,29 +3839,17 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			}
 		};
 
-		const _applyAutoPan = (immediate = false) => {
-			if (!_autoPanEnabled) return;
-			const generation = ++_autoPanGeneration;
-
-			// Clear any pending debounce
-			if (_autoPanDebounce !== null) {
-				clearTimeout(_autoPanDebounce);
-				_autoPanDebounce = null;
-			}
-
+		const _applyAutoPan = (immediate = false, onlyView?: PlayerMapView) => {
+			const currentMapId = config.mapId || resourcePath;
+			const followingViews = () => plugin.projectionManager?.getMapCameraTargets(currentMapId)
+				.map(target => target.view).filter(view => (!onlyView || onlyView === view) && view.isCameraFollowing()) ?? [];
+			if (!followingViews().length) return;
+			_cancelPendingAutoPan();
+			const generation = _autoPanGeneration;
 			const run = () => {
 				if (generation !== _autoPanGeneration) return;
-				const pm = plugin.projectionManager;
-				if (!pm) return;
-				const currentMapId = config.mapId || resourcePath;
-				// Only act when a free-mode projection is active for this map
-				const proj = pm.getProjectionForMap(currentMapId);
-				if (!proj || proj.state?.mode !== 'free') return;
-
-				const pv = Array.from(plugin._playerMapViews).find(
-					(v: any) => v.getMapId?.() === currentMapId || (v as any).mapId === currentMapId
-				) as any;
-				if (!pv) return;
+				const views = followingViews();
+				if (!views.length) return;
 
 				const avgGridSize = ((config.gridSizeW || config.gridSize || 50)
 					+ (config.gridSizeH || config.gridSize || 50)) / 2;
@@ -4085,139 +3989,28 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					return isAutoPanEligible(m);
 				});
 
-				const vpSize = typeof pv.getViewportSize === 'function'
-					? pv.getViewportSize()
-					: { width: 1920, height: 1080 };
-				const vpW = vpSize.width;
-				const vpH = vpSize.height;
-				const getAutoPanSafeViewport = () => {
-					const padding = 24;
-					const full = { x: 0, y: 0, w: vpW, h: vpH };
-					if (config.showInitiativeInPlayerView !== true || typeof pv.getInitiativeOverlayRect !== 'function') {
-						return full;
-					}
-					const overlay = pv.getInitiativeOverlayRect();
-					if (!overlay) return full;
-
-					const rightArea = {
-						x: Math.min(vpW - 120, overlay.right + padding),
-						y: 0,
-						w: Math.max(120, vpW - (overlay.right + padding)),
-						h: vpH,
-					};
-					if (rightArea.w >= vpW * 0.35) return rightArea;
-
-					const bottomArea = {
-						x: 0,
-						y: Math.min(vpH - 120, overlay.bottom + padding),
-						w: vpW,
-						h: Math.max(120, vpH - (overlay.bottom + padding)),
-					};
-					if (bottomArea.h >= vpH * 0.35) return bottomArea;
-
-					return full;
-				};
-				const safeViewport = getAutoPanSafeViewport();
-
-				let targetCx: number;
-				let targetCy: number;
-				let targetScale: number;
-				const fitScaleForBox = (boxW: number, boxH: number): number => {
-					return Math.min(safeViewport.w / boxW, safeViewport.h / boxH);
-				};
-
-				if (selectedVisionTokenId) {
-					// ── Single token: fit the wall-clipped vision footprint ──
-					const marker = findMarkerOrGroupBySelectionId(selectedVisionTokenId);
-					if (isAutoPanEligible(marker)) {
-						const box = getSingleTokenAutoPanBox(marker);
-						targetCx = box.cx;
-						targetCy = box.cy;
-						targetScale = fitScaleForBox(box.w, box.h);
-					} else {
-						const playerTokens = visionTokens.filter((m: any) => m.position);
-						if (playerTokens.length === 0) return;
-						if (playerTokens.length === 1) {
-							const box = getSingleTokenAutoPanBox(playerTokens[0]);
-							targetCx = box.cx;
-							targetCy = box.cy;
-							targetScale = fitScaleForBox(box.w, box.h);
-						} else {
-							let minX = Infinity, maxX = -Infinity;
-							let minY = Infinity, maxY = -Infinity;
-							for (const m of playerTokens) {
-								minX = Math.min(minX, m.position.x);
-								maxX = Math.max(maxX, m.position.x);
-								minY = Math.min(minY, m.position.y);
-								maxY = Math.max(maxY, m.position.y);
-							}
-							const padding = 6 * avgGridSize;
-							minX -= padding;
-							maxX += padding;
-							minY -= padding;
-							maxY += padding;
-							const boxW = maxX - minX;
-							const boxH = maxY - minY;
-							targetCx = (minX + maxX) / 2;
-							targetCy = (minY + maxY) / 2;
-							targetScale = fitScaleForBox(boxW, boxH);
-						}
-					}
+				const selected = selectedVisionTokenId ? findMarkerOrGroupBySelectionId(selectedVisionTokenId) : null;
+				const tokens = isAutoPanEligible(selected) ? [selected] : visionTokens;
+				if (!tokens.length) return;
+				let center: { x: number; y: number };
+				if (tokens.length === 1) {
+					const area = getSingleTokenAutoPanBox(tokens[0]);
+					center = { x: area.cx, y: area.cy };
 				} else {
-					// ── All Players: fit bounding box with comfortable padding ──
-					const playerTokens = visionTokens.filter((m: any) => m.position);
-					if (playerTokens.length === 0) return;
-
-					if (playerTokens.length === 1) {
-						// Only one player token: treat like single-token view
-						const box = getSingleTokenAutoPanBox(playerTokens[0]);
-						targetCx = box.cx;
-						targetCy = box.cy;
-						targetScale = fitScaleForBox(box.w, box.h);
-					} else {
-						// Compute bounding box
-						let minX = Infinity, maxX = -Infinity;
-						let minY = Infinity, maxY = -Infinity;
-						for (const m of playerTokens) {
-							minX = Math.min(minX, m.position.x);
-							maxX = Math.max(maxX, m.position.x);
-							minY = Math.min(minY, m.position.y);
-							maxY = Math.max(maxY, m.position.y);
-						}
-						// Add padding: 6 grid squares on each side
-						const padding = 6 * avgGridSize;
-						minX -= padding;
-						maxX += padding;
-						minY -= padding;
-						maxY += padding;
-
-						const boxW = maxX - minX;
-						const boxH = maxY - minY;
-
-						targetCx = (minX + maxX) / 2;
-						targetCy = (minY + maxY) / 2;
-						targetScale = fitScaleForBox(boxW, boxH);
-					}
+					const xs = tokens.map((marker: any) => marker.position.x);
+					const ys = tokens.map((marker: any) => marker.position.y);
+					center = { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 };
+				}
+				for (const view of views) {
+					const overlay = config.showInitiativeInPlayerView === true ? view.getInitiativeOverlayRect() : null;
+					const { width, height } = view.getViewportSize();
+					const right = overlay ? overlay.right + 24 : width;
+					const bottom = overlay ? overlay.bottom + 24 : height;
+					const point = width - right >= width * 0.35 ? { x: (width + right) / 2, y: height / 2 }
+						: height - bottom >= height * 0.35 ? { x: width / 2, y: (height + bottom) / 2 } : undefined;
+					view.followProjectionCamera(center.x, center.y, point);
 				}
 
-				// Clamp scale to stable tactical bounds. The upper bound keeps the
-				// rendered grid from becoming comically large on small rooms while
-				// still allowing closer views on low-resolution maps.
-				const maxAutoScale = Math.max(0.35, Math.min(1.8, 110 / avgGridSize));
-				targetScale = Math.max(0.05, Math.min(maxAutoScale, targetScale));
-
-				// Animate
-				const safeCenterX = safeViewport.x + safeViewport.w / 2;
-				const safeCenterY = safeViewport.y + safeViewport.h / 2;
-				if (typeof pv.smoothPanAndZoomToViewportPoint === 'function') {
-					pv.smoothPanAndZoomToViewportPoint(targetCx, targetCy, targetScale, safeCenterX, safeCenterY, 600);
-				} else if (typeof pv.smoothPanAndZoomTo === 'function') {
-					pv.smoothPanAndZoomTo(targetCx, targetCy, targetScale, 600);
-				} else {
-					// Fallback: set scale then pan
-					if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(targetScale);
-					if (typeof pv.smoothPanToImageCoords === 'function') pv.smoothPanToImageCoords(targetCx, targetCy, 600);
-				}
 			};
 
 			if (immediate) {
@@ -4479,35 +4272,13 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				}
 			});
 
-      // After opening a player view, if we have a GM-side viewRect, push its position to the new view
-      if ((viewport as any)._gmViewRect) {
-        const rect = (viewport as any)._gmViewRect as any;
-        // Delay a frame to allow player view to initialize
-        setTimeout(() => {
-          const pv = popoutLeaf.view as any;
-          if (pv && typeof pv.setTabletopPanFromImageCoords === 'function') {
-            try {
-              // compute and set PV scale so GM indicator maps to PV viewport
-              try {
-                const bounds = getRotatedRectBoundingSize(rect);
-                const wrap = (pv as any)?.mapContainer as HTMLElement | undefined;
-                if (wrap && bounds.w > 0 && bounds.h > 0) {
-                  const r = wrap.getBoundingClientRect();
-                  const desiredScale = Math.max(0.001, Math.min(100, Math.min(r.width / bounds.w, r.height / bounds.h)));
-                  if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(desiredScale as number);
-                  else (pv as any).tabletopScale = desiredScale;
-                }
-              } catch (e) { }
+			const playerView = popoutLeaf.view as PlayerMapView;
+			playerView.onMapReady(() => {
+				if (playerView.getCameraCommandVersion() === 0) playerView.fitProjectionCamera();
+				cameraControls?.refreshTargets();
+			});
+			cameraControls?.refreshTargets();
 
-              // Send rectangle center to player view (center-based approach)
-              const centerX = rect.x + rect.w / 2;
-              const centerY = rect.y + rect.h / 2;
-              pv.setTabletopPanFromImageCoords(centerX, centerY);
-            } catch (e) { }
-          }
-        }, 50);
-      }
-			
 			// Initial sync after a short delay to ensure player view is ready
 			setTimeout(() => {
 				if ((viewport as any)._syncPlayerView) {
@@ -6778,55 +6549,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					});
 				}
 
-        // Draw GM-side player view rectangle only when View Mode tool is active
-        // (keeps it out of the way during normal map editing)
-        try {
-          const gmRect = activeTool === 'player-view' ? ((plugin as any)._gmViewRect || (viewport as any)._gmViewRect) : null;
-          if (gmRect && gmRect.w && gmRect.h) {
-            ctx.save();
-            
-            const rotation = gmRect.rotation || 0;
-            const centerX = gmRect.x + gmRect.w / 2;
-            const centerY = gmRect.y + gmRect.h / 2;
-            
-            // Draw the indicator with rotation. The sign here determines visual alignment:
-            // +rotation: rotates indicator same direction as player view (image rotation)
-            // -rotation: rotates indicator opposite direction (viewport rotation)
-            // Current: using +rotation - test to verify correct alignment with player viewport
-            ctx.translate(centerX, centerY);
-            ctx.rotate(((rotation || 0) * Math.PI) / 180);
-            
-            // Draw rotated rectangle (centered at origin)
-            ctx.strokeStyle = '#00ffff';
-            ctx.lineWidth = 4;
-            ctx.setLineDash([10, 5]);
-            ctx.strokeRect(-gmRect.w / 2, -gmRect.h / 2, gmRect.w, gmRect.h);
-            
-            // Draw rotation indicator arrow (pointing to "up" direction of player view)
-            const arrowLen = Math.min(gmRect.w, gmRect.h) * 0.12;
-            ctx.strokeStyle = '#00ffff';
-            ctx.fillStyle = '#00ffff';
-            ctx.lineWidth = 3;
-            ctx.setLineDash([]);
-            
-            // Arrow shaft pointing up (this shows which way is "up" on the player screen)
-            ctx.beginPath();
-            ctx.moveTo(0, 0);
-            ctx.lineTo(0, -arrowLen);
-            ctx.stroke();
-            
-            // Arrow head
-            ctx.beginPath();
-            ctx.moveTo(0, -arrowLen);
-            ctx.lineTo(-arrowLen * 0.3, -arrowLen * 0.7);
-            ctx.lineTo(arrowLen * 0.3, -arrowLen * 0.7);
-            ctx.closePath();
-            ctx.fill();
-            
-            ctx.restore();
-          }
-        } catch (e) { }
-				
 				// Draw hexcrawl party position marker (visible on Player layer for GM)
 				if (config.hexcrawlState && config.hexcrawlState.enabled && config.hexcrawlState.partyPosition &&
 					(config.gridType === 'hex-horizontal' || config.gridType === 'hex-vertical') &&
@@ -9449,6 +9171,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			// Tool switching function
 			let quickPlacement: { markerId: string; layer: 'DM' | 'Player'; claim: () => boolean; finish: () => void } | undefined;
 			const setActiveTool = (tool: typeof activeTool) => {
+				cameraControls?.endDrag();
 				const previousPlacement = quickPlacement;
 				quickPlacement = undefined;
 				previousPlacement?.finish();
@@ -9607,24 +9330,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					aoeBtn.addClass('active');
 					viewport.style.cursor = 'crosshair';
         } else if (tool === 'player-view') {
-          // Block View Mode when this map is projected in Battle Mode
-          const _pvMapId = config.mapId || resourcePath;
-          const _pvProj = plugin.projectionManager?.getProjectionForMap(_pvMapId);
-          if (_pvProj && _pvProj.state.mode === 'battle') {
-            new Notice('View Mode is disabled during Battle Mode projection');
-            return;
-          }
-          viewport.style.cursor = 'crosshair';
-          viewport.focus(); // Focus viewport so keyboard events work
-          new Notice('Player View Mode: Drag to position, Q/E or [/] to rotate 90°', 4000);
-        } else if (tool === 'eraser') {
-					eraserBtn.addClass('active');
-					viewport.style.cursor = 'crosshair';
-					eraserCursorPos = null;
-					new Notice('Eraser: Click or drag to erase annotations', 3000);
-        } else if (tool === 'fog') {
-					fogBtn.addClass('active');
-					viewport.style.cursor = 'crosshair';
+					viewport.style.cursor = 'move';
+					new Notice('Drag inside the player frame, or use Q/E to rotate it. Escape exits this tool.', 4000);
 				} else if (tool === 'walls') {
 					wallsBtn.addClass('active');
 					viewport.style.cursor = 'crosshair';
@@ -9903,8 +9610,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						gridCanvas.style.width = `${img.width}px`;
 						gridCanvas.style.height = `${img.height}px`;
 					}
+					cameraControls?.scheduleFrame();
 				});
 				resizeObserver.observe(img);
+				cameraControls?.scheduleFrame();
 			};
 			// Attach the handler to the appropriate event
 			if (config.isVideo) {
@@ -9917,6 +9626,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 
 			// Mouse wheel zoom (always active)
 			viewport.addEventListener('wheel', (e: WheelEvent) => {
+				if (pvDropdown.contains(e.target as Node)) return;
 				e.preventDefault();
 				
 				const rect = viewport.getBoundingClientRect();
@@ -9948,7 +9658,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				viewport.focus();
 				// Ignore clicks on UI panels (toolbar, layer menu, player view button, controls)
 				const target = e.target as Node;
-				if (toolbarWrapper.contains(target) || playerViewBtn.contains(target) || controls.contains(target)) {
+				if (toolbarWrapper.contains(target) || playerViewBtn.contains(target) || pvDropdown.contains(target) || controls.contains(target)) {
 					return;
 				}
 				
@@ -11057,124 +10767,9 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						// Encounter battlemap creation is now handled via button in the travel log
 					});
 				}
-        else if (activeTool === 'player-view') {
-          // Check if clicking inside existing rect to move it (accounting for rotation)
-          const existingRect = (plugin as any)._gmViewRect || (viewport as any)._gmViewRect;
-          isMovingGmRect = false;
-          if (existingRect && existingRect.w && existingRect.h) {
-            // Transform click point to rect's local coordinate system
-            const rotation = existingRect.rotation || 0;
-            const centerX = existingRect.x + existingRect.w / 2;
-            const centerY = existingRect.y + existingRect.h / 2;
-
-            // Translate click to be relative to center
-            const relX = mapPos.x - centerX;
-            const relY = mapPos.y - centerY;
-
-            // Rotate click point by negative rotation to get local coords
-            const rad = (-rotation * Math.PI) / 180;
-            const cos = Math.cos(rad);
-            const sin = Math.sin(rad);
-            const localX = relX * cos - relY * sin;
-            const localY = relX * sin + relY * cos;
-
-            // Check if local coords are inside rect bounds
-            if (Math.abs(localX) <= existingRect.w / 2 && Math.abs(localY) <= existingRect.h / 2) {
-              // Move existing rect - store offset in WORLD space (center-based)
-              isMovingGmRect = true;
-              // Keep gmDragCurrent for consistency
-              gmDragCurrent = { x: mapPos.x, y: mapPos.y };
-              isDraggingGmRect = true;
-              viewport.style.cursor = 'grabbing';
-              // Store world-space offset from mouse to rect center so movement is rotation-independent
-              const centerX = existingRect.x + existingRect.w / 2;
-              const centerY = existingRect.y + existingRect.h / 2;
-              (plugin as any)._gmRectDragOffsetWorld = { x: mapPos.x - centerX, y: mapPos.y - centerY };
-            }
-          }
-
-          if (!isMovingGmRect) {
-            // Start GM view-rect drag (create new rect)
-            gmDragStart = { x: mapPos.x, y: mapPos.y };
-            gmDragCurrent = { x: mapPos.x, y: mapPos.y };
-            isDraggingGmRect = true;
-            viewport.style.cursor = 'grabbing';
-            // Reset any stored drag offsets
-            (plugin as any)._gmRectDragOffset = null;
-            (plugin as any)._gmRectDragOffsetWorld = null;
-
-            // Calculate rect size and position as an unrotated footprint + rotation
-            let rectW = Math.round(img.naturalWidth * 0.3);
-            let rectH = Math.round(img.naturalHeight * 0.3);
-            let currentRotation = 0;
-            let targetScale = 1.0; // Default scale, may be updated by calibration
-            // Center the rect where the user clicked
-            const centerX = mapPos.x;
-            const centerY = mapPos.y;
-            try {
-              if ((plugin as any)._playerMapViews && (plugin as any)._playerMapViews.size > 0) {
-                const firstView = Array.from((plugin as any)._playerMapViews)[0] as any;
-                if (firstView && firstView.mapContainer) {
-                  const viewRect = firstView.mapContainer.getBoundingClientRect();
-                  
-                  // Use calibrated scale if available, otherwise use a reasonable default
-                  const cal = plugin.settings?.tabletopCalibration;
-                  
-                  if (cal && cal.pixelsPerMm && config.gridSize > 0) {
-                    // Calculate scale that makes grid match calibrated miniature size
-                    const miniBaseMm = cal.miniBaseMm || 25;
-                    const _gsAvgCal = ((config.gridSizeW || config.gridSize || 70) + (config.gridSizeH || config.gridSize || 70)) / 2;
-                    targetScale = (cal.pixelsPerMm * miniBaseMm) / _gsAvgCal;
-                  } else {
-                  }
-                  
-                  // Rectangle dimensions: viewport size divided by target scale
-                  // This ensures the rectangle fits exactly what the player will see
-                  rectW = Math.max(100, Math.round(viewRect.width / targetScale));
-                  rectH = Math.max(100, Math.round(viewRect.height / targetScale));
-                  currentRotation = 0; // Always start at 0°, GM can rotate with Q/E keys
-                  
-                }
-              }
-            } catch (e) { console.error('[GM] rect size calculation error', e); }
-
-            const rect = {
-              x: Math.round(centerX - rectW / 2),
-              y: Math.round(centerY - rectH / 2),
-              w: rectW,
-              h: rectH,
-              rotation: currentRotation,
-              targetScale: targetScale  // Store the calibrated scale for consistent zoom across rotations
-            };
-            try { (viewport as any)._gmViewRect = rect; } catch (e) { }
-            try { (plugin as any)._gmViewRect = rect; } catch (e) { }
-            redrawAnnotations();
-
-            // Broadcast to player views (center-based approach)
-            try {
-              if ((plugin as any)._playerMapViews) {
-                const mapId = config.mapId || resourcePath;
-                (plugin as any)._playerMapViews.forEach((pv: any) => {
-                  if ((pv as any).mapId !== mapId) return; // Only update views for this map
-                  try {
-                    // Use stored targetScale from rectangle (calibrated scale that should remain constant)
-                    try {
-                      const desiredScale = (rect as any).targetScale || 1.0;
-                      if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(desiredScale as number);
-                      else (pv as any).tabletopScale = desiredScale;
-                    } catch (e) { console.error('[GM] scale set error', e); }
-
-                    // Send rectangle center to player view (center-based approach)
-                    const centerX = rect.x + rect.w / 2;
-                    const centerY = rect.y + rect.h / 2;
-                    if (typeof pv.setTabletopRotation === 'function') pv.setTabletopRotation(rect.rotation);
-                    if (typeof pv.setTabletopPanFromImageCoords === 'function') pv.setTabletopPanFromImageCoords(centerX, centerY);
-                  } catch (e) { }
-                });
-              }
-            } catch (e) { }
-          }
-        }
+				else if (activeTool === 'player-view') {
+					cameraControls?.startDrag(mapPos);
+				}
 
 				e.preventDefault();
 			});
@@ -11696,67 +11291,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						redrawAnnotations();
 						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
 					}
-        } else if (activeTool === 'player-view' && isDraggingGmRect && gmDragStart) {
-          // Update GM view rect as mouse moves
-          gmDragCurrent = { x: mapPos.x, y: mapPos.y };
-          const existingRect = (plugin as any)._gmViewRect || (viewport as any)._gmViewRect;
-          let rect: any;
-          
-          // Check if we're moving an existing rect or creating a new one
-          if (isMovingGmRect && existingRect) {
-            // Moving existing rect: use WORLD-space offset so movement does not depend on rect rotation
-            const off = (plugin as any)._gmRectDragOffsetWorld || { x: 0, y: 0 };
-            // Rect center follows mouse minus stored world offset
-            const centerX = mapPos.x - off.x;
-            const centerY = mapPos.y - off.y;
-            rect = {
-              x: centerX - existingRect.w / 2,
-              y: centerY - existingRect.h / 2,
-              w: existingRect.w,
-              h: existingRect.h,
-              rotation: existingRect.rotation || 0,
-              targetScale: existingRect.targetScale // Preserve calibrated scale during drag
-            };
-          } else {
-            // Creating new rect by dragging corners
-            const x1 = Math.min(gmDragStart.x, gmDragCurrent.x);
-            const y1 = Math.min(gmDragStart.y, gmDragCurrent.y);
-            const x2 = Math.max(gmDragStart.x, gmDragCurrent.x);
-            const y2 = Math.max(gmDragStart.y, gmDragCurrent.y);
-            rect = {
-              x: Math.round(x1),
-              y: Math.round(y1),
-              w: Math.max(1, Math.round(x2 - x1)),
-              h: Math.max(1, Math.round(y2 - y1)),
-              rotation: existingRect?.rotation || 0
-            };
-          }
-          
-          try { (viewport as any)._gmViewRect = rect; } catch (e) { }
-          try { (plugin as any)._gmViewRect = rect; } catch (e) { }
-          redrawAnnotations();
-          // Broadcast to player views (center-based approach)
-          try {
-            if ((plugin as any)._playerMapViews) {
-              const mapId = config.mapId || resourcePath;
-              (plugin as any)._playerMapViews.forEach((pv: any) => {
-                if ((pv as any).mapId !== mapId) return; // Only update views for this map
-                try {
-                  // Use stored targetScale from rectangle (remains constant during drag)
-                  try {
-                    const desiredScale = (rect as any).targetScale || 1.0;
-                    if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(desiredScale as number);
-                    else (pv as any).tabletopScale = desiredScale;
-                  } catch (e) { }
-
-                  // Send rectangle center to player view
-                  const centerX = rect.x + rect.w / 2;
-                  const centerY = rect.y + rect.h / 2;
-                  try { if (typeof pv.setTabletopPanFromImageCoords === 'function') pv.setTabletopPanFromImageCoords(centerX, centerY); } catch (e) { }
-                } catch (e) { }
-              });
-            }
-          } catch (e) { }
+				} else if (activeTool === 'player-view') {
+					cameraControls?.moveDrag(mapPos);
 				}
 			});
 
@@ -11764,7 +11300,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		viewport.addEventListener('dblclick', (e: MouseEvent) => {
 			// Ignore double-clicks on UI panels
 			const target = e.target as Node;
-			if (toolbarWrapper.contains(target) || playerViewBtn.contains(target) || controls.contains(target)) {
+			if (toolbarWrapper.contains(target) || playerViewBtn.contains(target) || pvDropdown.contains(target) || controls.contains(target)) {
 				return;
 			}
 			if (activeTool === 'fog' && selectedFogShape === 'polygon' && fogPolygonPoints.length >= 3) {
@@ -12186,33 +11722,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					// Final authoritative redraw + save
 					redrawGridOverlays();
 					plugin.saveMapAnnotations(config, el);
-        } else if (activeTool === 'player-view' && isDraggingGmRect) {
-          // Finish GM rect drag
-          isDraggingGmRect = false;
-          isMovingGmRect = false;
-          viewport.style.cursor = 'crosshair';
-          // Ensure rect exists on plugin + viewport
-          const rect = (viewport as any)._gmViewRect || (plugin as any)._gmViewRect || null;
-          if (rect) {
-            try { (plugin as any)._gmViewRect = rect; } catch (e) { }
-            try { (viewport as any)._gmViewRect = rect; } catch (e) { }
-            // Broadcast to player views (center-based approach)
-            try {
-              if ((plugin as any)._playerMapViews) {
-                const mapId = config.mapId || resourcePath;
-                (plugin as any)._playerMapViews.forEach((pv: any) => {
-                  if ((pv as any).mapId !== mapId) return; // Only update views for this map
-                  try {
-                    // Send rectangle center to player view (center-based approach)
-                    const centerX = rect.x + rect.w / 2;
-                    const centerY = rect.y + rect.h / 2;
-                    if (typeof pv.setTabletopRotation === 'function') pv.setTabletopRotation(rect.rotation);
-                    if (typeof pv.setTabletopPanFromImageCoords === 'function') pv.setTabletopPanFromImageCoords(centerX, centerY);
-                  } catch (e) { }
-                });
-              }
-            } catch (e) { }
-          }
+				} else if (activeTool === 'player-view') {
+					cameraControls?.endDrag();
 				} else if (activeTool === 'draw' && isDrawing) {
 					isDrawing = false;
 					if (currentPath.length > 2) {
@@ -12267,6 +11778,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			});
 
 			viewport.addEventListener('mouseleave', () => {
+				cameraControls?.endDrag();
 				if (activeTool === 'pan' && isDragging) {
 					isDragging = false;
 					viewport.style.cursor = 'grab';
@@ -12368,16 +11880,11 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				}
 			});
 
-			// Listen for player view rect updates from player window panning
-			viewport.addEventListener('gm-rect-updated', () => {
-				redrawAnnotations();
-			});
-
 			// Keyboard shortcuts for tools and player-view rotation
 			viewport.addEventListener('keydown', (e: KeyboardEvent) => {
 				// Skip tool shortcuts when an input/textarea is focused
 				const tag = (e.target as HTMLElement)?.tagName;
-				if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+				if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || pvDropdown.contains(e.target as Node)) return;
 
 				// ── Undo / Redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z) ──
 				if ((e.ctrlKey || e.metaKey) && !e.altKey) {
@@ -12630,107 +12137,12 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				}
 				
 				if (activeTool === 'player-view') {
-					const gmRect = (plugin as any)._gmViewRect || (viewport as any)._gmViewRect;
-					if (!gmRect) return;
-					
-					if (e.key === 'q' || e.key === 'Q' || e.key === '[') {
-						// Rotate counterclockwise 90 degrees - keep center fixed
+					if (e.key === 'Escape') {
 						e.preventDefault();
-						
-						// Calculate current center
-						const oldCenterX = gmRect.x + gmRect.w / 2;
-						const oldCenterY = gmRect.y + gmRect.h / 2;
-						
-						// Update rotation (w/h stay the same, canvas rotation handles visual)
-						gmRect.rotation = ((gmRect.rotation || 0) - 90 + 360) % 360;
-						
-						// Keep center fixed, recalculate top-left (w/h unchanged)
-						gmRect.x = Math.round(oldCenterX - gmRect.w / 2);
-						gmRect.y = Math.round(oldCenterY - gmRect.h / 2);
-						
-						// Clear drag offset so it gets recalculated on next click
-						(plugin as any)._gmRectDragOffsetWorld = null;
-						
-						redrawAnnotations();
-						
-						// Broadcast rotation and position to player views
-						try {
-							if ((plugin as any)._playerMapViews) {
-                                const mapId = config.mapId || resourcePath;
-                                const centerX = gmRect.x + gmRect.w / 2;
-                                const centerY = gmRect.y + gmRect.h / 2;
-                (plugin as any)._playerMapViews.forEach((pv: any) => {
-                  if ((pv as any).mapId !== mapId) return; // Only update views for this map
-                  try {
-                    // set PV scale to project GM rect into PV viewport
-                    try {
-                      const bounds = getRotatedRectBoundingSize(gmRect);
-                      const wrap = pv?.mapContainer as HTMLElement | undefined;
-                      if (wrap && bounds.w > 0 && bounds.h > 0) {
-                        const r = wrap.getBoundingClientRect();
-                        const desiredScale = Math.max(0.001, Math.min(100, Math.min(r.width / bounds.w, r.height / bounds.h)));
-                        if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(desiredScale as number);
-                        else (pv as any).tabletopScale = desiredScale;
-                      }
-                    } catch (e) { }
-
-                    if (typeof pv.setTabletopRotation === 'function') {
-                      pv.setTabletopRotation(gmRect.rotation);
-                    }
-                    if (typeof pv.setTabletopPanFromImageCoords === 'function') {
-                      pv.setTabletopPanFromImageCoords(centerX, centerY);
-                    }
-                  } catch (e) { }
-                });
-							}
-						} catch (e) { }
-					} else if (e.key === 'e' || e.key === 'E' || e.key === ']') {
-						// Rotate clockwise 90 degrees - keep center fixed
+						setActiveTool('select');
+					} else if (['q', 'e', '[', ']'].includes(e.key.toLowerCase())) {
 						e.preventDefault();
-						
-						// Calculate current center
-						const oldCenterX = gmRect.x + gmRect.w / 2;
-						const oldCenterY = gmRect.y + gmRect.h / 2;
-						
-						// Update rotation (w/h stay the same, canvas rotation handles visual)
-						gmRect.rotation = ((gmRect.rotation || 0) + 90) % 360;
-						
-						// Keep center fixed, recalculate top-left (w/h unchanged)
-						gmRect.x = Math.round(oldCenterX - gmRect.w / 2);
-						gmRect.y = Math.round(oldCenterY - gmRect.h / 2);
-						
-						// Clear drag offset so it gets recalculated on next click
-						(plugin as any)._gmRectDragOffsetWorld = null;
-						
-						redrawAnnotations();
-						
-						// Broadcast rotation and position to player views
-						try {
-							if ((plugin as any)._playerMapViews) {
-                                const mapId = config.mapId || resourcePath;
-                                const centerX = gmRect.x + gmRect.w / 2;
-                                const centerY = gmRect.y + gmRect.h / 2;
-                (plugin as any)._playerMapViews.forEach((pv: any) => {
-                  if ((pv as any).mapId !== mapId) return; // Only update views for this map
-                  try {
-                    // Use stored targetScale instead of recalculating from rotated bounds
-                    // The scale represents image-pixels-per-screen-pixel and should remain constant across rotations
-                    try {
-                      const desiredScale = (gmRect as any).targetScale || 1.0;
-                      if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(desiredScale as number);
-                      else (pv as any).tabletopScale = desiredScale;
-                    } catch (e) { }
-
-                    if (typeof pv.setTabletopRotation === 'function') {
-                      pv.setTabletopRotation(gmRect.rotation);
-                    }
-                    if (typeof pv.setTabletopPanFromImageCoords === 'function') {
-                      pv.setTabletopPanFromImageCoords(centerX, centerY);
-                    }
-                  } catch (e) { }
-                });
-							}
-						} catch (e) { }
+						cameraControls?.rotate(['q', '['].includes(e.key.toLowerCase()) ? -90 : 90);
 					}
 				}
 			});
@@ -12740,7 +12152,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				// Ignore right-clicks on UI panels
 				const target = e.target as Node;
 				if (e.defaultPrevented || (target as Element)?.closest?.('.dnd-map-room-popover') ||
-					toolbarWrapper.contains(target) || playerViewBtn.contains(target) || controls.contains(target)) {
+					toolbarWrapper.contains(target) || playerViewBtn.contains(target) || pvDropdown.contains(target) || controls.contains(target)) {
 					return;
 				}
 				const mapPos = screenToMap(e.clientX, e.clientY);
@@ -14921,6 +14333,15 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				).open();
 			});
 
+			if (plugin.projectionManager) {
+				cameraControls = new ProjectionCameraControls(plugin.projectionManager, config.mapId || resourcePath, pvDropdown,
+					mapWrapper, playerViewBtn, screenToMap,
+					() => ({ x: img.width / (img.naturalWidth || 1), y: img.height / (img.naturalHeight || 1) }), () => {
+						pvDropdown.addClass('hidden');
+						setActiveTool('player-view');
+					}, view => _applyAutoPan(true, view));
+			}
+
 			// ── Register with MapController (external API) ──
 			const unregisterMapController = plugin.mapController.register({
 				mapId: config.mapId || resourcePath,
@@ -14959,6 +14380,9 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				},
 			});
 			const releaseMap = () => {
+				_cancelPendingAutoPan();
+				cameraControls?.destroy();
+				cameraControls = undefined;
 				quickPlacement?.finish();
 				quickPlacement = undefined;
 				unregisterMapController();
