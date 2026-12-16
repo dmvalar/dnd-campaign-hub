@@ -1,5 +1,12 @@
 import { ProjectionCameraControls } from "./ProjectionCameraControls";
 import type { PlayerMapView } from "./PlayerMapView";
+import { drawTokenDragRoute } from "./drawTokenDragRoute";
+import { beginTokenDragPreview, withoutTokenDragPreview } from "../map/tokenDragPreview";
+import {
+  TokenDragRoute, dragSamples, movementWallBlocks, nextTunnelDragIndex, sameMapPoint, segmentsIntersect,
+  snapTokenPoint, tokenLattice, tokenSweepBlocked, traceGridDrag, tunnelSweepBlocked,
+  type MapPoint, type TokenDragRuler,
+} from "../map/tokenDragRoute";
 import { App, MarkdownRenderChild, MarkdownRenderer, Menu, Modal, Notice, Setting, TFile, TFolder, WorkspaceLeaf, requestUrl } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { resolveEncounterPartyMembers } from "../encounter/renderEncounterView";
@@ -381,7 +388,15 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		let draggingMarkerIndex = -1; // Index of marker being dragged (-1 = none)
 		let dragOffsetX = 0;
 		let dragOffsetY = 0;
-		let markerDragOrigin: { x: number; y: number } | null = null; // Original position when dragging a marker
+		let tokenDrag: {
+			preview: ReturnType<typeof beginTokenDragPreview>;
+			route: TokenDragRoute;
+			lattice?: ReturnType<typeof tokenLattice>;
+			creatureSize?: number;
+			startTunnelIndex?: number;
+			startLateralOffset?: number;
+			digStart?: TunnelSegment["path"];
+		} | null = null;
 		let _autoPanPrimedForCurrentDrag = false;
 
 		// ── Drag-performance: rAF coalescing & static layer caching ─────────
@@ -1037,7 +1052,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				}
 				const def = marker.markerId ? plugin.markerLibrary.getMarker(marker.markerId) : null;
 				if (def) {
-					if (['player', 'npc', 'creature'].includes(def.type) && def.creatureSize && config.gridSize) {
+					if (['player', 'npc', 'creature'].includes(def.type) && config.gridSize) {
 						const squares = CREATURE_SIZE_SQUARES[getMarkerCreatureSize(marker, def)] || 1;
 						const gsW = config.gridSizeW || config.gridSize;
 						const gsH = config.gridSizeH || config.gridSize;
@@ -1134,47 +1149,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				if (isCreatureSizedMarker(marker)) marker.creatureSize = size;
 			};
 
-			const movementWallBlocks = (wall: any): boolean => {
-				const type = wall.type || 'wall';
-				if ((type === 'door' || type === 'secret' || type === 'pivotDoor' || type === 'secretPivot') && wall.open) return false;
-				return type !== 'window' || !wall.open;
-			};
-
-			const getMovementWallSegments = () => {
-				return (config.walls || [])
-					.filter((wall: any) => wall?.start && wall?.end && movementWallBlocks(wall))
-					.map((wall: any) => {
-						if (isPivotType(wall.type) && wall.open) {
-							const hinge = (wall.pivotEnd || 'start') === 'start' ? wall.start : wall.end;
-							const free = (wall.pivotEnd || 'start') === 'start' ? wall.end : wall.start;
-							const dx = free.x - hinge.x;
-							const dy = free.y - hinge.y;
-							const dir = wall.openDirection || 1;
-							const rotated = { x: hinge.x - dy * dir, y: hinge.y + dx * dir };
-							return (wall.pivotEnd || 'start') === 'start'
-								? { ...wall, start: hinge, end: rotated }
-								: { ...wall, start: rotated, end: hinge };
-						}
-						return wall;
-					});
-			};
-
-			const segmentsIntersect = (a: { x: number; y: number }, b: { x: number; y: number }, c: { x: number; y: number }, d: { x: number; y: number }): boolean => {
-				const orient = (p: { x: number; y: number }, q: { x: number; y: number }, r: { x: number; y: number }) =>
-					(q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
-				const onSeg = (p: { x: number; y: number }, q: { x: number; y: number }, r: { x: number; y: number }) =>
-					Math.min(p.x, r.x) - 0.001 <= q.x && q.x <= Math.max(p.x, r.x) + 0.001 &&
-					Math.min(p.y, r.y) - 0.001 <= q.y && q.y <= Math.max(p.y, r.y) + 0.001;
-				const o1 = orient(a, b, c);
-				const o2 = orient(a, b, d);
-				const o3 = orient(c, d, a);
-				const o4 = orient(c, d, b);
-				if (Math.abs(o1) < 0.001 && onSeg(a, c, b)) return true;
-				if (Math.abs(o2) < 0.001 && onSeg(a, d, b)) return true;
-				if (Math.abs(o3) < 0.001 && onSeg(c, a, d)) return true;
-				if (Math.abs(o4) < 0.001 && onSeg(c, b, d)) return true;
-				return (o1 > 0) !== (o2 > 0) && (o3 > 0) !== (o4 > 0);
-			};
+			const getMovementWallSegments = () =>
+				(config.walls || []).filter((wall: any) => wall?.start && wall?.end && movementWallBlocks(wall));
 
 			const tokenMoveBlocked = (from: { x: number; y: number }, to: { x: number; y: number }): boolean => {
 				if (Math.abs(from.x - to.x) < 0.001 && Math.abs(from.y - to.y) < 0.001) return false;
@@ -1904,32 +1880,35 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			let updateUndoRedoButtons: () => void = () => {};
 
 			/** Snapshot current annotation arrays using structuredClone (no JSON round-trip). */
-			const _snapshotState = (): HistoryState => ({
-				markers: structuredClone(config.markers || []),
-				walls: structuredClone(config.walls || []),
-				lightSources: structuredClone(config.lightSources || []),
-				drawings: structuredClone(config.drawings || []),
-				fogOfWar: structuredClone(config.fogOfWar || { enabled: true, regions: [] }),
-				highlights: structuredClone(config.highlights || []),
-				aoeEffects: structuredClone(config.aoeEffects || []),
-				tunnels: structuredClone(config.tunnels || []),
-				envAssets: structuredClone(config.envAssets || []),
-				roomAnnotations: structuredClone(config.roomAnnotations || []),
-				roomAnnotationDefaults: structuredClone(config.roomAnnotationDefaults || { badgeSize: 32, fontSize: 14, fontColor: '#111827' }),
-				gridSize: config.gridSize,
-				gridSizeW: config.gridSizeW,
-				gridSizeH: config.gridSizeH,
-				gridOffsetX: config.gridOffsetX ?? 0,
-				gridOffsetY: config.gridOffsetY ?? 0,
-				gridVisible: config.gridVisible,
-				hexTerrains: structuredClone(config.hexTerrains || []),
-				hexClimates: structuredClone(config.hexClimates || []),
-				customTerrainDescriptions: structuredClone(config.customTerrainDescriptions || {}),
-				hexcrawlState: structuredClone(config.hexcrawlState || null),
-				tileElevations: structuredClone(config.tileElevations || {}),
-				difficultTerrain: structuredClone(config.difficultTerrain || {}),
-				poiReferences: structuredClone(config.poiReferences || []),
-			});
+			const _snapshotState = (): HistoryState => {
+				const saved = withoutTokenDragPreview(config);
+				return {
+					markers: structuredClone(saved.markers || []),
+					walls: structuredClone(config.walls || []),
+					lightSources: structuredClone(config.lightSources || []),
+					drawings: structuredClone(config.drawings || []),
+					fogOfWar: structuredClone(config.fogOfWar || { enabled: true, regions: [] }),
+					highlights: structuredClone(config.highlights || []),
+					aoeEffects: structuredClone(saved.aoeEffects || []),
+					tunnels: structuredClone(saved.tunnels || []),
+					envAssets: structuredClone(config.envAssets || []),
+					roomAnnotations: structuredClone(config.roomAnnotations || []),
+					roomAnnotationDefaults: structuredClone(config.roomAnnotationDefaults || { badgeSize: 32, fontSize: 14, fontColor: '#111827' }),
+					gridSize: config.gridSize,
+					gridSizeW: config.gridSizeW,
+					gridSizeH: config.gridSizeH,
+					gridOffsetX: config.gridOffsetX ?? 0,
+					gridOffsetY: config.gridOffsetY ?? 0,
+					gridVisible: config.gridVisible,
+					hexTerrains: structuredClone(config.hexTerrains || []),
+					hexClimates: structuredClone(config.hexClimates || []),
+					customTerrainDescriptions: structuredClone(config.customTerrainDescriptions || {}),
+					hexcrawlState: structuredClone(config.hexcrawlState || null),
+					tileElevations: structuredClone(config.tileElevations || {}),
+					difficultTerrain: structuredClone(config.difficultTerrain || {}),
+					poiReferences: structuredClone(config.poiReferences || []),
+				};
+			};
 
 			/** Restore a snapshot onto the live config. */
 			const _restoreState = (s: HistoryState) => {
@@ -4027,24 +4006,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		const _syncPlayerViewImmediate = (opts?: { forceFullUpdate?: boolean }) => {
 			_pvSyncScheduled = false;
 			if (plugin._playerMapViews && plugin._playerMapViews.size > 0) {
-				// Build drag ruler data if a marker is being dragged
-				let dragRuler: { origin: { x: number; y: number }; current: { x: number; y: number }; pathCells?: { col: number; row: number; dist: number }[]; totalDist?: number; climbDist?: number; markerId?: string; visibleToPlayers?: boolean } | null = null;
-				if (markerDragOrigin && draggingMarkerIndex >= 0 && config.markers[draggingMarkerIndex]) {
-					const draggedMarker = config.markers[draggingMarkerIndex];
-					if ((draggedMarker.layer || 'Player') !== 'DM') {
-						const currentPos = draggedMarker.position;
-						const pathResult = computeGridMovePath(markerDragOrigin, currentPos);
-						dragRuler = {
-							origin: { x: markerDragOrigin.x, y: markerDragOrigin.y },
-							current: { x: currentPos.x, y: currentPos.y },
-							pathCells: pathResult.cells,
-							totalDist: pathResult.totalDist,
-							climbDist: pathResult.climbDist,
-							markerId: draggedMarker.markerId,
-							visibleToPlayers: markerContributesPlayerVision(draggedMarker)
-						};
-					}
-				}
+				const draggedMarker = tokenDrag?.preview.marker;
+				const dragRuler: TokenDragRuler | null = tokenDrag && draggedMarker && draggedMarker.layer !== 'DM'
+					? { ...measureTokenDrag(tokenDrag), markerId: draggedMarker.markerId, visibleToPlayers: markerContributesPlayerVision(draggedMarker) }
+					: null;
 				// Build measure ruler data if ruler is active
 				let measureRuler: { start: { x: number; y: number }; end: { x: number; y: number } } | null = null;
 				if (rulerStart && rulerEnd && rulerComplete) {
@@ -4827,12 +4792,12 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			// animation frame only trigger ONE redraw (the last state wins).
 			const _requestDragRedraw = () => {
 				if (_dragRedrawRafId) return; // already scheduled
-				_dragRedrawRafId = requestAnimationFrame(() => {
+				_dragRedrawRafId = (viewport.ownerDocument.defaultView ?? window).requestAnimationFrame(() => {
 					_dragRedrawRafId = 0;
 					if (draggingMarkerIndex >= 0) {
 						_dragRedrawFast();
 						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-						if (!_autoPanPrimedForCurrentDrag) {
+						if (!_autoPanPrimedForCurrentDrag && (tokenDrag?.route.points.length ?? 0) > 1) {
 							_autoPanPrimedForCurrentDrag = true;
 							_applyAutoPan(true);
 						}
@@ -4978,7 +4943,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				drawMarker(ctx, draggedMarker);
 
 				// 5. Drag ruler + tunnel preview + movement path
-				if (markerDragOrigin) {
+				if (tokenDrag) {
 					const currentPos = draggedMarker.position;
 
 					// Tunnel preview
@@ -5005,7 +4970,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						}
 					}
 
-					drawMovementPath(ctx, markerDragOrigin, currentPos);
+					drawActiveTokenRoute(ctx, tokenDrag);
 				}
 			};
 
@@ -6661,7 +6626,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				}
 
 				// Draw marker drag ruler (skip when building static layer — drawn in overlay)
-				if (markerDragOrigin && draggingMarkerIndex >= 0 && !_buildingStaticLayer) {
+				if (tokenDrag && draggingMarkerIndex >= 0 && !_buildingStaticLayer) {
 					const draggedMarker = config.markers[draggingMarkerIndex];
 					const currentPos = draggedMarker.position;
 					
@@ -6693,7 +6658,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					}
 					
 					// Draw grid-based movement path with D&D 5e distance
-					drawMovementPath(ctx, markerDragOrigin, currentPos);
+					drawActiveTokenRoute(ctx, tokenDrag);
 				}
 				
 				// Draw active ruler
@@ -7021,25 +6986,15 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				return (markerDef.pixelSize || 30) / 2;
 			};
 
-			/**
-			 * Snap a position to the correct grid cell center for a given creature size.
-			 * Tiny tokens (squares=0.5) snap to half-cell quadrants so 4 fit per tile.
-			 * All other sizes snap to full-cell boundaries.
-			 */
-			const snapTokenToGrid = (posX: number, posY: number, sizeSquares: number): { x: number; y: number } => {
-				const gsW = config.gridSizeW || config.gridSize || 70;
-				const gsH = config.gridSizeH || config.gridSize || 70;
-				const ox = config.gridOffsetX || 0;
-				const oy = config.gridOffsetY || 0;
-				// For tiny tokens the snap step is half a cell; for everything else it's full cell widths
-				const stepX = sizeSquares < 1 ? gsW * sizeSquares : gsW;
-				const stepY = sizeSquares < 1 ? gsH * sizeSquares : gsH;
-				const halfTokenW = (sizeSquares * gsW) / 2;
-				const halfTokenH = (sizeSquares * gsH) / 2;
-				const col = Math.round((posX - ox - halfTokenW) / stepX);
-				const row = Math.round((posY - oy - halfTokenH) / stepY);
-				return { x: ox + col * stepX + halfTokenW, y: oy + row * stepY + halfTokenH };
-			};
+			const movementGrid = () => ({
+				width: config.gridSizeW || config.gridSize || 70,
+				height: config.gridSizeH || config.gridSize || 70,
+				offsetX: config.gridOffsetX || 0,
+				offsetY: config.gridOffsetY || 0,
+			});
+
+			const snapTokenToGrid = (x: number, y: number, sizeSquares: number) =>
+				snapTokenPoint({ x, y }, tokenLattice(movementGrid(), sizeSquares));
 
 			// Image cache for marker token images
 			const markerImageCache: Map<string, HTMLImageElement> = new Map();
@@ -8117,209 +8072,153 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				return Math.max(gs, Math.round(pixelDist / gs) * gs);
 			};
 
-			/**
-			 * Compute grid-based movement path from pixelOrigin to pixelCurrent.
-			 * Returns cell coords traversed + total D&D distance + cumulative climb distance.
-			 * Uses optional 5/10/5/10 diagonal rule (Variant: Diagonals from DMG).
-			 */
-			const computeGridMovePath = (
-				originPx: { x: number; y: number },
-				currentPx: { x: number; y: number },
-			): { cells: { col: number; row: number; dist: number }[]; totalDist: number; climbDist: number } => {
-				const gsW = config.gridSizeW || config.gridSize || 70;
-				const gsH = config.gridSizeH || config.gridSize || 70;
-				const ox = config.gridOffsetX || 0;
-				const oy = config.gridOffsetY || 0;
-				const scaleVal = config.scale?.value || 5;
+			const measureTokenDrag = (drag: NonNullable<typeof tokenDrag>) => drag.route.measure(
+				movementGrid(), config.scale?.value || 5, drag.lattice, config.difficultTerrain, config.tileElevations,
+			);
 
-				// Convert pixel positions to grid coordinates
-				const startCol = Math.floor((originPx.x - ox) / gsW);
-				const startRow = Math.floor((originPx.y - oy) / gsH);
-				const endCol = Math.floor((currentPx.x - ox) / gsW);
-				const endRow = Math.floor((currentPx.y - oy) / gsH);
-
-				if (startCol === endCol && startRow === endRow) {
-					return { cells: [], totalDist: 0, climbDist: 0 };
-				}
-
-				// Track elevation along path for 3D distance
-				let prevElevation = config.tileElevations ? (config.tileElevations[`${startCol},${startRow}`] || 0) : 0;
-				let climbDist = 0;
-
-				// Bresenham-like line through grid cells
-				const cells: { col: number; row: number; dist: number }[] = [];
-				let c = startCol;
-				let r = startRow;
-				const dc = endCol - startCol;
-				const dr = endRow - startRow;
-				const absDc = Math.abs(dc);
-				const absDr = Math.abs(dr);
-				const stepC = dc > 0 ? 1 : -1;
-				const stepR = dr > 0 ? 1 : -1;
-
-				let totalDist = 0;
-				let diagCount = 0; // tracks diagonals for 5/10 alternation
-
-				if (absDc >= absDr) {
-					let err = absDc / 2;
-					for (let i = 0; i < absDc; i++) {
-						const prevC = c;
-						const prevR = r;
-						err -= absDr;
-						let movedDiag = false;
-						if (err < 0) {
-							r += stepR;
-							err += absDc;
-							movedDiag = true;
-						}
-						c += stepC;
-						{
-							let stepCost: number;
-							if (movedDiag) {
-								diagCount++;
-								stepCost = (diagCount % 2 === 1) ? scaleVal : scaleVal * 2;
-							} else {
-								stepCost = scaleVal;
-							}
-							// Double cost for difficult terrain (D&D 5e PHB)
-							if (config.difficultTerrain && config.difficultTerrain[`${c},${r}`]) {
-								stepCost *= 2;
-							}
-							totalDist += stepCost;
-						}
-						// Track elevation change
-						const cellElev = config.tileElevations ? (config.tileElevations[`${c},${r}`] || 0) : 0;
-						climbDist += Math.abs(cellElev - prevElevation);
-						prevElevation = cellElev;
-						cells.push({ col: c, row: r, dist: totalDist });
-					}
-				} else {
-					let err = absDr / 2;
-					for (let i = 0; i < absDr; i++) {
-						const prevC = c;
-						const prevR = r;
-						err -= absDc;
-						let movedDiag = false;
-						if (err < 0) {
-							c += stepC;
-							err += absDr;
-							movedDiag = true;
-						}
-						r += stepR;
-						{
-							let stepCost: number;
-							if (movedDiag) {
-								diagCount++;
-								stepCost = (diagCount % 2 === 1) ? scaleVal : scaleVal * 2;
-							} else {
-								stepCost = scaleVal;
-							}
-							// Double cost for difficult terrain (D&D 5e PHB)
-							if (config.difficultTerrain && config.difficultTerrain[`${c},${r}`]) {
-								stepCost *= 2;
-							}
-							totalDist += stepCost;
-						}
-						// Track elevation change
-						const cellElev = config.tileElevations ? (config.tileElevations[`${c},${r}`] || 0) : 0;
-						climbDist += Math.abs(cellElev - prevElevation);
-						prevElevation = cellElev;
-						cells.push({ col: c, row: r, dist: totalDist });
-					}
-				}
-
-				return { cells, totalDist, climbDist };
+			const drawActiveTokenRoute = (ctx: CanvasRenderingContext2D, drag: NonNullable<typeof tokenDrag>) => {
+				drawTokenDragRoute(ctx, measureTokenDrag(drag), movementGrid().height, config.scale?.value || 5, config.scale?.unit || 'feet');
 			};
 
-			/**
-			 * Draw movement path tile highlighting and distance label.
-			 * Used by both GM view and (via sync) player view.
-			 * Now includes elevation-aware 3D distance when tiles have elevation.
-			 */
-			const drawMovementPath = (
-				ctx: CanvasRenderingContext2D,
-				originPx: { x: number; y: number },
-				currentPx: { x: number; y: number },
-				pathData?: { cells: { col: number; row: number; dist: number }[]; totalDist: number; climbDist?: number },
-			) => {
-				const gsW = config.gridSizeW || config.gridSize || 70;
-				const gsH = config.gridSizeH || config.gridSize || 70;
-				const ox = config.gridOffsetX || 0;
-				const oy = config.gridOffsetY || 0;
-				const scaleUnit = config.scale?.unit || 'feet';
-				const scaleVal = config.scale?.value || 5;
+			const startTokenDrag = (index: number) => {
+				const preview = beginTokenDragPreview(config, index);
+				const marker = preview.marker;
+				const def = marker.markerId ? plugin.markerLibrary.getMarker(marker.markerId) : null;
+				const creatureSize = def && ['player', 'npc', 'creature'].includes(def.type)
+					? CREATURE_SIZE_SQUARES[getMarkerCreatureSize(marker, def)] || 1 : undefined;
+				const group = isTokenGroup(marker);
+				tokenDrag = {
+					preview, route: new TokenDragRoute(marker.position), creatureSize,
+					lattice: config.gridSize && (group || creatureSize !== undefined || marker.tunnelState)
+						? tokenLattice(movementGrid(), creatureSize ?? 1) : undefined,
+					startTunnelIndex: marker.tunnelState?.pathIndex,
+					startLateralOffset: marker.tunnelState?.lateralOffset,
+					digStart: marker.elevation?.isBurrowing && marker.elevation.leaveTunnel
+						? config.tunnels.find((tunnel: TunnelSegment) => tunnel.creatorMarkerId === marker.id && tunnel.active)?.path.slice()
+						: undefined,
+				};
+				draggingMarkerIndex = index;
+				_staticLayerDirty = true;
+				_requestDragRedraw();
+			};
 
-				const path = pathData || computeGridMovePath(originPx, currentPx);
-				if (path.cells.length === 0) return;
-
-				ctx.save();
-
-				// Highlight traversed cells
-				ctx.fillStyle = 'rgba(255, 255, 0, 0.15)';
-				ctx.strokeStyle = 'rgba(255, 255, 0, 0.35)';
-				ctx.lineWidth = 1.5;
-				for (const cell of path.cells) {
-					const cellX = cell.col * gsW + ox;
-					const cellY = cell.row * gsH + oy;
-					ctx.fillRect(cellX, cellY, gsW, gsH);
-					ctx.strokeRect(cellX + 0.5, cellY + 0.5, gsW - 1, gsH - 1);
+			const extendTunnelDrag = (drag: NonNullable<typeof tokenDrag>, tunnel: TunnelSegment, target: MapPoint, step: number) => {
+				const marker = drag.preview.marker;
+				const state = marker.tunnelState!;
+				const size = drag.creatureSize ?? 1;
+				const { width, height } = movementGrid();
+				const gridSize = (width + height) / 2;
+				const lattice = drag.lattice ?? tokenLattice(movementGrid(), size);
+				const maxLateral = computeMaxLateral(tunnel, size, gridSize);
+				const widthInPixels = getTunnelWidth(tunnel, gridSize);
+				const radius = getPlacedMarkerRadius(marker);
+				const clearance = widthInPixels / 2 - radius;
+				if (clearance < 0) return;
+				for (const sample of dragSamples(marker.position, target, step)) {
+					const index = nextTunnelDragIndex(tunnel.path, state.pathIndex, sample, widthInPixels / 2);
+					if (index === null) break;
+					const node = tunnel.path[index]!;
+					const center = snapTokenPoint(node, lattice);
+					const perpendicular = getPathPerpendicular(tunnel.path, index);
+					const offset = (sample.x - center.x) * perpendicular.x + (sample.y - center.y) * perpendicular.y;
+					const lateral = Math.max(-maxLateral, Math.min(maxLateral, Math.round(offset / gridSize) * gridSize));
+					const destination = { x: center.x + perpendicular.x * lateral, y: center.y + perpendicular.y * lateral };
+					const sectionStart = Math.max(0, Math.min(index, state.pathIndex) - 1);
+					const sectionEnd = Math.max(index, state.pathIndex) + 2;
+					const section = tunnel.path.slice(sectionStart, sectionEnd).map(point => snapTokenPoint(point, lattice));
+					const blocked = (from: MapPoint, to: MapPoint) => tunnelSweepBlocked(from, to, section, clearance, step / 2);
+					// The recorded tunnel already defines which diagonal steps are passable.
+					traceGridDrag(drag.route.current, destination, lattice, blocked, point => drag.route.visit(point), () => false);
+					if (!sameMapPoint(snapTokenPoint(drag.route.current, lattice), snapTokenPoint(destination, lattice))) break;
+					state.pathIndex = index;
+					state.lateralOffset = lateral;
+					if (node.elevation !== undefined) {
+						marker.elevation ??= {};
+						marker.elevation.depth = node.elevation;
+					}
 				}
+			};
 
-				// Dashed ruler line
-				ctx.strokeStyle = '#ffff00';
-				ctx.lineWidth = 3;
-				ctx.setLineDash([8, 4]);
-				ctx.beginPath();
-				ctx.moveTo(originPx.x, originPx.y);
-				ctx.lineTo(currentPx.x, currentPx.y);
-				ctx.stroke();
-				ctx.setLineDash([]);
-
-				// Calculate 3D distance including climb
-				const climbDist = path.climbDist || 0;
-				let displayDist: number;
-				if (climbDist > 0) {
-					// 3D Pythagorean: sqrt(horizontal² + vertical²), rounded to nearest grid unit
-					const raw3D = Math.sqrt(path.totalDist * path.totalDist + climbDist * climbDist);
-					displayDist = Math.max(scaleVal, Math.round(raw3D / scaleVal) * scaleVal);
-				} else {
-					displayDist = path.totalDist;
+			const previewDugTunnel = (drag: NonNullable<typeof tokenDrag>) => {
+				if (!drag.digStart) return;
+				const tunnel = config.tunnels.find((item: TunnelSegment) => item.creatorMarkerId === drag.preview.marker.id && item.active);
+				if (!tunnel) return;
+				const path = drag.digStart.slice();
+				for (const point of drag.route.points.slice(1)) {
+					const snapped = snapTokenToGrid(point.x, point.y, drag.creatureSize ?? 1);
+					const last = path[path.length - 1];
+					if (last && Math.hypot(snapped.x - last.x, snapped.y - last.y) < TUNNEL_MIN_PATH_SPACING) continue;
+					const next = { ...snapped, elevation: drag.preview.marker.elevation?.depth };
+					if (isZigZag(path, snapped.x, snapped.y)) path[path.length - 1] = next;
+					else path.push(next);
 				}
+				tunnel.path = path;
+				const grid = movementGrid();
+				tunnel.walls = generateTunnelWalls(path, getTunnelWidth(tunnel, (grid.width + grid.height) / 2));
+			};
 
-				// Distance label — big, near the current position
-				let labelText = `${displayDist} ${scaleUnit}`;
-				if (climbDist > 0) {
-					labelText += ` (↕${climbDist}ft)`;
+			const moveTokenDrag = (drag: NonNullable<typeof tokenDrag>, target: MapPoint) => {
+				const marker = drag.preview.marker;
+				const previous = marker.position;
+				const grid = movementGrid();
+				const step = Math.min(grid.width, grid.height) / 4;
+				const tunnel = marker.tunnelState && config.tunnels.find((item: TunnelSegment) => item.id === marker.tunnelState?.tunnelId);
+				if (tunnel?.path.length) extendTunnelDrag(drag, tunnel, target, step);
+				else {
+					const onSurface = marker.layer !== 'DM' && !marker.elevation?.isBurrowing;
+					const walls = onSurface && (drag.creatureSize !== undefined || markerMovementBlockedByWalls(marker))
+						? getMovementWallSegments() : [];
+					const radius = getPlacedMarkerRadius(marker);
+					const blocked = (from: MapPoint, to: MapPoint) => tokenSweepBlocked(from, to, radius, walls);
+					if (drag.lattice) traceGridDrag(previous, target, drag.lattice, blocked, point => drag.route.visit(point));
+					else {
+						for (const point of dragSamples(previous, target, step)) {
+							if (blocked(drag.route.current, point)) break;
+							drag.route.visit(point);
+						}
+					}
 				}
-				ctx.font = 'bold 22px sans-serif';
-				ctx.textAlign = 'center';
-				ctx.textBaseline = 'middle';
+				marker.position = { ...drag.route.current };
+				const dx = marker.position.x - previous.x;
+				const dy = marker.position.y - previous.y;
+				if (dx !== 0 || dy !== 0) {
+					for (const area of config.aoeEffects) {
+						if (!marker.id || area.anchorMarkerId !== marker.id) continue;
+						area.origin.x += dx;
+						area.origin.y += dy;
+						area.end.x += dx;
+						area.end.y += dy;
+					}
+					previewDugTunnel(drag);
+				}
+				_requestDragRedraw();
+			};
 
-				// Position label above current token position
-				const labelX = currentPx.x;
-				const labelY = currentPx.y - gsH * 0.8;
-
-				// Background pill
-				const metrics = ctx.measureText(labelText);
-				const pillPadX = 10;
-				const pillPadY = 5;
-				const pillW = metrics.width + pillPadX * 2;
-				const pillH = 24 + pillPadY * 2;
-				ctx.fillStyle = 'rgba(0, 0, 0, 0.75)';
-				ctx.beginPath();
-				ctx.roundRect(labelX - pillW / 2, labelY - pillH / 2, pillW, pillH, 8);
-				ctx.fill();
-
-				// Text outline
-				ctx.strokeStyle = '#000000';
-				ctx.lineWidth = 4;
-				ctx.strokeText(labelText, labelX, labelY);
-
-				// Text fill
-				ctx.fillStyle = '#ffff00';
-				ctx.fillText(labelText, labelX, labelY);
-
-				ctx.restore();
+			const finishTokenDrag = (commit: boolean, disposing = false) => {
+				const drag = tokenDrag;
+				if (!drag) return;
+				const marker = drag.preview.marker;
+				const changed = drag.route.points.length > 1
+					|| drag.startTunnelIndex !== marker.tunnelState?.pathIndex
+					|| (drag.startLateralOffset ?? 0) !== (marker.tunnelState?.lateralOffset ?? 0);
+				const save = commit && changed && config.markers[draggingMarkerIndex] === marker;
+				if (save) {
+					saveToHistory();
+					if (drag.creatureSize !== undefined && config.gridSize && !marker.tunnelState) applyTileElevation(marker);
+				}
+				drag.preview.finish(save);
+				tokenDrag = null;
+				draggingMarkerIndex = -1;
+				_autoPanPrimedForCurrentDrag = false;
+				_staticLayerDirty = true;
+				_cancelPendingAutoPan();
+				if (!disposing) {
+					viewport.style.cursor = 'default';
+					redrawAnnotations();
+				}
+				if (save) plugin.saveMapAnnotations(config, el);
+				_syncPlayerViewImmediate({ forceFullUpdate: true });
+				if (!disposing) _applyAutoPan(true);
 			};
 
 			/**
@@ -9171,6 +9070,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			// Tool switching function
 			let quickPlacement: { markerId: string; layer: 'DM' | 'Player'; claim: () => boolean; finish: () => void } | undefined;
 			const setActiveTool = (tool: typeof activeTool) => {
+				finishTokenDrag(false);
 				cameraControls?.endDrag();
 				const previousPlacement = quickPlacement;
 				quickPlacement = undefined;
@@ -9776,12 +9676,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						const dist = Math.sqrt(Math.pow(m.position.x - mapPos.x, 2) + Math.pow(m.position.y - mapPos.y, 2));
 						if (dist <= r) {
 							_cancelPendingAutoPan();
-							saveToHistory();
-							draggingMarkerIndex = i;
+							startTokenDrag(i);
 							_autoPanPrimedForCurrentDrag = false;
 							dragOffsetX = m.position.x - mapPos.x;
 							dragOffsetY = m.position.y - mapPos.y;
-							markerDragOrigin = { x: m.position.x, y: m.position.y };
 							viewport.style.cursor = 'grabbing';
 							selectedElementForDuplication = { type: 'marker', index: i };
 							foundMarker = true;
@@ -10804,167 +10702,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					// Lightweight: reuse canvas, just clear + redraw lines
 					redrawGridOverlays();
 					redrawAnnotations();
-				} else if (activeTool === 'select' && draggingMarkerIndex >= 0) {
-					// Dragging a marker
-					const draggedMarker = config.markers[draggingMarkerIndex];
-					const prevX = draggedMarker.position.x;
-					const prevY = draggedMarker.position.y;
-					
-					// Check if marker is in a tunnel (traversing)
-					if (draggedMarker.tunnelState && config.tunnels) {
-						const tunnel = config.tunnels.find((t: any) => t.id === draggedMarker.tunnelState.tunnelId);
-						if (tunnel && tunnel.path && tunnel.path.length > 0) {
-							// Constrain movement to tunnel path
-							// Find closest point on the tunnel path to the desired position
-							const desiredPos = {
-								x: mapPos.x + dragOffsetX,
-								y: mapPos.y + dragOffsetY
-							};
-							
-							let closestIndex = draggedMarker.tunnelState.pathIndex;
-							let closestDistance = Infinity;
-							
-							// Search entire tunnel path since grid-snapped points may be far apart
-							const startIdx = 0;
-							const endIdx = tunnel.path.length - 1;
-							
-							for (let i = startIdx; i <= endIdx; i++) {
-								const pathPoint = tunnel.path[i];
-								const dx = desiredPos.x - pathPoint.x;
-								const dy = desiredPos.y - pathPoint.y;
-								const dist = Math.sqrt(dx * dx + dy * dy);
-								
-								if (dist < closestDistance) {
-									closestDistance = dist;
-									closestIndex = i;
-								}
-							}
-							
-							// Update pathIndex and snap position to the nearest grid-cell
-							// centre along the tunnel path so tunnel movement is grid-aligned.
-							draggedMarker.tunnelState.pathIndex = closestIndex;
-							const _tpRaw = tunnel.path[closestIndex];
-							const _tMarkerDef = draggedMarker.markerId
-								? plugin.markerLibrary.getMarker(draggedMarker.markerId) : null;
-							const _tSizeSq = _tMarkerDef
-								? (CREATURE_SIZE_SQUARES[getMarkerCreatureSize(draggedMarker, _tMarkerDef)] || 1) : 1;
-							const _tSnapped = snapTokenToGrid(_tpRaw.x, _tpRaw.y, _tSizeSq);
-
-							// ── Lateral freedom for smaller creatures in wider tunnels ──
-							const gs = ((config.gridSizeW || config.gridSize || 70) + (config.gridSizeH || config.gridSize || 70)) / 2;
-							const maxLat = computeMaxLateral(tunnel, _tSizeSq, gs);
-							if (maxLat > 0) {
-								const perp = getPathPerpendicular(tunnel.path, closestIndex);
-								// Project desired offset from centre-line onto perpendicular
-								const offX = desiredPos.x - _tSnapped.x;
-								const offY = desiredPos.y - _tSnapped.y;
-								let latRaw = offX * perp.x + offY * perp.y;
-								// Snap lateral offset to grid increments so movement stays grid-aligned
-								latRaw = Math.round(latRaw / gs) * gs;
-								// Clamp to available room
-								latRaw = Math.max(-maxLat, Math.min(maxLat, latRaw));
-								draggedMarker.tunnelState.lateralOffset = latRaw;
-								// Compute final position and re-snap to grid
-								const candidate = snapTokenToGrid(
-									_tSnapped.x + perp.x * latRaw,
-									_tSnapped.y + perp.y * latRaw,
-									_tSizeSq,
-								);
-								draggedMarker.position = { x: candidate.x, y: candidate.y };
-							} else {
-								draggedMarker.tunnelState.lateralOffset = 0;
-								draggedMarker.position = { x: _tSnapped.x, y: _tSnapped.y };
-							}
-
-							// Update elevation to match tunnel path at this point
-							const pathElevation = _tpRaw.elevation;
-							if (pathElevation !== undefined) {
-								if (!draggedMarker.elevation) draggedMarker.elevation = {};
-								draggedMarker.elevation.depth = pathElevation;
-							}
-						} else {
-							// Tunnel not found, allow free movement
-							const desiredPosition = {
-								x: mapPos.x + dragOffsetX,
-								y: mapPos.y + dragOffsetY
-							};
-							if (!markerMovementBlockedByWalls(draggedMarker) || !tokenMoveBlocked(draggedMarker.position, desiredPosition)) {
-								draggedMarker.position = desiredPosition;
-							}
-						}
-					} else {
-						// Normal free movement
-						const desiredPosition = {
-							x: mapPos.x + dragOffsetX,
-							y: mapPos.y + dragOffsetY
-						};
-						if (!markerMovementBlockedByWalls(draggedMarker) || !tokenMoveBlocked(draggedMarker.position, desiredPosition)) {
-							draggedMarker.position = desiredPosition;
-						}
-					}
-					
-					// Track tunnel path if marker is actively burrowing (creating a tunnel)
-					if (draggedMarker.elevation?.isBurrowing && draggedMarker.elevation?.leaveTunnel && config.tunnels) {
-						const activeTunnel = config.tunnels.find((t: any) => 
-							t.creatorMarkerId === draggedMarker.id && t.active
-						);
-						if (activeTunnel && activeTunnel.path.length > 0) {
-							// Snap path points to grid tile centers (every tile the token walks on)
-							const markerDef = draggedMarker.markerId ? plugin.markerLibrary.getMarker(draggedMarker.markerId) : null;
-							const sizeInSquares = markerDef ? (CREATURE_SIZE_SQUARES[getMarkerCreatureSize(draggedMarker, markerDef)] || 1) : 1;
-							const snapped = snapTokenToGrid(draggedMarker.position.x, draggedMarker.position.y, sizeInSquares);
-							const snappedX = snapped.x;
-							const snappedY = snapped.y;
-							
-							const lastPoint = activeTunnel.path[activeTunnel.path.length - 1];
-							
-							// Only add if we moved to a different grid cell and meet min spacing
-							const ptDx = snappedX - lastPoint.x;
-							const ptDy = snappedY - lastPoint.y;
-							const ptDist = Math.sqrt(ptDx * ptDx + ptDy * ptDy);
-							if ((snappedX !== lastPoint.x || snappedY !== lastPoint.y) && ptDist >= TUNNEL_MIN_PATH_SPACING) {
-								let shouldAdd = true;
-								
-								// Check for zig-zag (direction reversal)
-								if (isZigZag(activeTunnel.path, snappedX, snappedY)) {
-									// Moving backwards - update last point instead
-									lastPoint.x = snappedX;
-									lastPoint.y = snappedY;
-									lastPoint.elevation = draggedMarker.elevation?.depth;
-									shouldAdd = false;
-								}
-							
-								if (shouldAdd) {
-									activeTunnel.path.push({ 
-										x: snappedX, 
-										y: snappedY,
-										elevation: draggedMarker.elevation?.depth
-									});
-								}
-							
-								// Regenerate tunnel walls after path update
-								if (activeTunnel.path.length >= 2) {
-									const tunnelWidth = getTunnelWidth(activeTunnel, ((config.gridSizeW || config.gridSize || 70) + (config.gridSizeH || config.gridSize || 70)) / 2);
-									activeTunnel.walls = generateTunnelWalls(activeTunnel.path, tunnelWidth);
-								}
-							}
-						}
-					}
-				
-				// Move anchored AoE effects with the marker
-				const dxAoe = draggedMarker.position.x - prevX;
-				const dyAoe = draggedMarker.position.y - prevY;
-				if (dxAoe !== 0 || dyAoe !== 0) {
-					config.aoeEffects.forEach((aoe: any) => {
-						if (aoe.anchorMarkerId === draggedMarker.id) {
-							aoe.origin.x += dxAoe;
-							aoe.origin.y += dyAoe;
-							aoe.end.x += dxAoe;
-							aoe.end.y += dyAoe;
-						}
-					});
-				}
-				_requestDragRedraw();
+				} else if (activeTool === 'select' && tokenDrag) {
+					if (config.markers[draggingMarkerIndex] === tokenDrag.preview.marker) {
+						moveTokenDrag(tokenDrag, { x: mapPos.x + dragOffsetX, y: mapPos.y + dragOffsetY });
+					} else finishTokenDrag(false);
 				} else if (activeTool === 'select' && draggingLightIndex >= 0) {
 					// Dragging a light
 					const draggedLight = config.lightSources[draggingLightIndex];
@@ -11346,6 +11087,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			});
 
 			viewport.addEventListener('mouseup', (e: MouseEvent) => {
+				if (tokenDrag && e.button !== 0 && !isTemporaryPan) return;
 				// Handle middle mouse button release - restore previous tool
 				if (e.button === 1 && isTemporaryPan) {
 					isDragging = false;
@@ -11470,86 +11212,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					textAnnotTransformStart = null;
 					textAnnotRotateStart = 0;
 					viewport.style.cursor = 'default';
-				} else if (activeTool === 'select' && draggingMarkerIndex >= 0) {
-					// Drop marker: snap creature types to grid
-					const m = config.markers[draggingMarkerIndex];
-					const mDef = m.markerId ? plugin.markerLibrary.getMarker(m.markerId) : null;
-
-					if (isTokenGroup(m) && config.gridSize) {
-						const snapped = snapPointForGroupRelease(m.position.x, m.position.y);
-						if (!tokenMoveBlocked(m.position, snapped)) {
-							m.position.x = snapped.x;
-							m.position.y = snapped.y;
-						}
-					}
-					
-					// First snap the token to grid (if applicable)
-					if (mDef && ['player', 'npc', 'creature'].includes(mDef.type) && config.gridSize) {
-						const squares = CREATURE_SIZE_SQUARES[getMarkerCreatureSize(m, mDef)] || 1;
-						const snapped = snapTokenToGrid(m.position.x, m.position.y, squares);
-						const snapAllowed = !markerMovementBlockedByWalls(m) || !tokenMoveBlocked(m.position, snapped);
-						const snapDx = snapAllowed ? snapped.x - m.position.x : 0;
-						const snapDy = snapAllowed ? snapped.y - m.position.y : 0;
-						if (snapAllowed) {
-							m.position.x = snapped.x;
-							m.position.y = snapped.y;
-						}
-						
-						// Update anchored AoE effects with snap delta
-						if (snapDx !== 0 || snapDy !== 0) {
-							config.aoeEffects.forEach((aoe: any) => {
-								if (aoe.anchorMarkerId === m.id) {
-									aoe.origin.x += snapDx;
-									aoe.origin.y += snapDy;
-									aoe.end.x += snapDx;
-									aoe.end.y += snapDy;
-								}
-							});
-						}
-						
-						// Auto-apply tile ground elevation after snap
-						applyTileElevation(m);
-					}
-					
-					// THEN finalize tunnel path AFTER token is snapped
-					if (m.elevation?.isBurrowing && m.elevation?.leaveTunnel && config.tunnels) {
-						const activeTunnel = config.tunnels.find((t: any) => 
-							t.creatorMarkerId === m.id && t.active
-						);
-						if (activeTunnel && activeTunnel.path.length > 0) {
-							// Snap final position to grid tile center (same logic as during movement)
-							const sizeInSquares = mDef ? (CREATURE_SIZE_SQUARES[getMarkerCreatureSize(m, mDef)] || 1) : 1;
-							const snapped = snapTokenToGrid(m.position.x, m.position.y, sizeInSquares);
-							const snappedX = snapped.x;
-							const snappedY = snapped.y;
-							
-							const lastPoint = activeTunnel.path[activeTunnel.path.length - 1];
-							
-							// Check if adding this point would create a zig-zag (direction reversal)
-							if (snappedX !== lastPoint.x || snappedY !== lastPoint.y) {
-								if (isZigZag(activeTunnel.path, snappedX, snappedY)) {
-									// Update last point instead of adding
-									lastPoint.x = snappedX;
-									lastPoint.y = snappedY;
-									lastPoint.elevation = m.elevation?.depth;
-								} else {
-									activeTunnel.path.push({ x: snappedX, y: snappedY, elevation: m.elevation?.depth });
-								}
-							}
-						}
-					}
-					draggingMarkerIndex = -1;
-					markerDragOrigin = null;
-					_autoPanPrimedForCurrentDrag = false;
-					_staticLayerDirty = true; // invalidate drag cache for next drag
-					viewport.style.cursor = 'default';
-					redrawAnnotations();
-					plugin.saveMapAnnotations(config, el);
-					// Sync to player views (includes tunnel path updates)
-					if ((viewport as any)._syncPlayerView) {
-						(viewport as any)._syncPlayerView();
-					}
-					_applyAutoPan(true);
+				} else if (activeTool === 'select' && tokenDrag) {
+					finishTokenDrag(true);
 				} else if (activeTool === 'select' && draggingLightIndex >= 0) {
 					// Drop light: save position
 					draggingLightIndex = -1;
@@ -11783,18 +11447,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					isDragging = false;
 					viewport.style.cursor = 'grab';
 					redrawAnnotations();
-				} else if (activeTool === 'select' && draggingMarkerIndex >= 0) {
-					draggingMarkerIndex = -1;
-					markerDragOrigin = null;
-					_autoPanPrimedForCurrentDrag = false;
-					_staticLayerDirty = true; // invalidate drag cache
-					viewport.style.cursor = 'default';
-					redrawAnnotations();
-					plugin.saveMapAnnotations(config, el);
-					if ((viewport as any)._syncPlayerView) {
-						(viewport as any)._syncPlayerView();
-					}
-					_applyAutoPan(true);
+				} else if (activeTool === 'select' && tokenDrag) {
+					finishTokenDrag(false);
 				} else if (activeTool === 'select' && draggingLightIndex >= 0) {
 					draggingLightIndex = -1;
 					lightDragOrigin = null;
@@ -11885,6 +11539,15 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				// Skip tool shortcuts when an input/textarea is focused
 				const tag = (e.target as HTMLElement)?.tagName;
 				if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || pvDropdown.contains(e.target as Node)) return;
+
+				if (tokenDrag) {
+					if (e.key === 'Escape') {
+						finishTokenDrag(false);
+						e.preventDefault();
+						e.stopPropagation();
+					}
+					return;
+				}
 
 				// ── Undo / Redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z) ──
 				if ((e.ctrlKey || e.metaKey) && !e.altKey) {
@@ -14379,7 +14042,12 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					},
 				},
 			});
+			const cancelDragOnBlur = () => finishTokenDrag(false);
+			const ownerWindow = viewport.ownerDocument.defaultView;
+			ownerWindow?.addEventListener('blur', cancelDragOnBlur);
 			const releaseMap = () => {
+				ownerWindow?.removeEventListener('blur', cancelDragOnBlur);
+				finishTokenDrag(false, true);
 				_cancelPendingAutoPan();
 				cameraControls?.destroy();
 				cameraControls = undefined;

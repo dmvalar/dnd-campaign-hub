@@ -2,6 +2,7 @@
 import type DndCampaignHubPlugin from "../main";
 import { BATTLEMAP_TEMPLATE_FOLDER } from "./MapCreationModal";
 import { normalizeMapAnnotations } from "./MapFactory";
+import { withoutTokenDragPreview } from "./tokenDragPreview";
 
 const SAVE_DEBOUNCE_MS = 1000;
 const TEMPLATE_LINK_FIELDS = ['templateSourceId', 'templateSourceName', 'templateSyncedAt'];
@@ -191,7 +192,7 @@ export function prepareMapAnnotationCreate(plugin: DndCampaignHubPlugin, mapId: 
 async function writeMapAnnotations(plugin: DndCampaignHubPlugin, mapId: string, config: any): Promise<void> {
 	// Normalization retains nested references. Serialize before any adapter I/O
 	// so edits during this write cannot change the revision being written.
-	const mapData = normalizeMapAnnotations(config);
+	const mapData = normalizeMapAnnotations(withoutTokenDragPreview(config));
 	mapData.mapId = mapId;
 	mapData.lastModified = new Date().toISOString();
 	let annotationJson = JSON.stringify(mapData, null, 2);
@@ -269,7 +270,7 @@ export async function loadMapAnnotations(plugin: DndCampaignHubPlugin, mapId: st
 	try {
 		const pending = plugin._pendingSaves.get(mapId);
 		if (pending) {
-			return normalizeMapAnnotations(structuredClone(pending.config));
+			return normalizeMapAnnotations(structuredClone(withoutTokenDragPreview(pending.config)));
 		}
 
 		const annotationPath = getMapAnnotationPath(plugin, mapId);

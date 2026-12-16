@@ -1,3 +1,5 @@
+import { drawTokenDragRoute } from "./drawTokenDragRoute";
+import type { TokenDragRuler } from "../map/tokenDragRoute";
 import { App, ItemView, Notice, WorkspaceLeaf } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { PLAYER_MAP_VIEW_TYPE } from "../constants";
@@ -697,8 +699,11 @@ export class PlayerMapView extends ItemView {
     // Rulers
     if (c.dragRuler) {
       n(1);
-      n(c.dragRuler.origin?.x || 0); n(c.dragRuler.origin?.y || 0);
-      n(c.dragRuler.current?.x || 0); n(c.dragRuler.current?.y || 0);
+      s(c.dragRuler.markerId || '');
+      n(c.dragRuler.visibleToPlayers ? 1 : 0);
+      n((c.dragRuler.totalDist ?? 0) * 1000);
+      n((c.dragRuler.climbDist ?? 0) * 1000);
+      for (const point of c.dragRuler.points ?? []) { n(point.x * 1000); n(point.y * 1000); }
     }
     if (c.measureRuler) {
       n(2);
@@ -3718,126 +3723,9 @@ export class PlayerMapView extends ItemView {
   }
 
   private drawDragRuler(ctx: CanvasRenderingContext2D, config: any) {
-    const origin = config.dragRuler.origin;
-    const current = config.dragRuler.current;
-    const gs = config.gridSize || 70;
-    const ox = config.gridOffsetX || 0;
-    const oy = config.gridOffsetY || 0;
-    const scaleUnit = config.scale?.unit || 'feet';
-    const scaleVal = config.scale?.value || 5;
-
-    // Use pre-computed path data from sync payload, or compute locally
-    let pathCells: { col: number; row: number; dist: number }[] = config.dragRuler.pathCells || [];
-    let totalDist: number = config.dragRuler.totalDist ?? 0;
-    let climbDist: number = config.dragRuler.climbDist ?? 0;
-
-    // If no pre-computed path, compute locally (fallback)
-    if (pathCells.length === 0 && (origin.x !== current.x || origin.y !== current.y)) {
-      const scaleVal = config.scale?.value || 5;
-      const startCol = Math.floor((origin.x - ox) / gs);
-      const startRow = Math.floor((origin.y - oy) / gs);
-      const endCol = Math.floor((current.x - ox) / gs);
-      const endRow = Math.floor((current.y - oy) / gs);
-      if (startCol !== endCol || startRow !== endRow) {
-        let c = startCol, r = startRow;
-        const dc = endCol - startCol, dr = endRow - startRow;
-        const absDc = Math.abs(dc), absDr = Math.abs(dr);
-        const stepC = dc > 0 ? 1 : -1, stepR = dr > 0 ? 1 : -1;
-        let diagCount = 0;
-        if (absDc >= absDr) {
-          let err = absDc / 2;
-          for (let i = 0; i < absDc; i++) {
-            err -= absDr;
-            let movedDiag = false;
-            if (err < 0) { r += stepR; err += absDc; movedDiag = true; }
-            c += stepC;
-            let stepCost: number;
-            if (movedDiag) { diagCount++; stepCost = (diagCount % 2 === 1) ? scaleVal : scaleVal * 2; }
-            else { stepCost = scaleVal; }
-            if (config.difficultTerrain && config.difficultTerrain[`${c},${r}`]) { stepCost *= 2; }
-            totalDist += stepCost;
-            pathCells.push({ col: c, row: r, dist: totalDist });
-          }
-        } else {
-          let err = absDr / 2;
-          for (let i = 0; i < absDr; i++) {
-            err -= absDc;
-            let movedDiag = false;
-            if (err < 0) { c += stepC; err += absDr; movedDiag = true; }
-            r += stepR;
-            let stepCost: number;
-            if (movedDiag) { diagCount++; stepCost = (diagCount % 2 === 1) ? scaleVal : scaleVal * 2; }
-            else { stepCost = scaleVal; }
-            if (config.difficultTerrain && config.difficultTerrain[`${c},${r}`]) { stepCost *= 2; }
-            totalDist += stepCost;
-            pathCells.push({ col: c, row: r, dist: totalDist });
-          }
-        }
-      }
-    }
-
-    if (pathCells.length === 0) return;
-
-    ctx.save();
-
-    // Highlight traversed cells
-    ctx.fillStyle = 'rgba(255, 255, 0, 0.15)';
-    ctx.strokeStyle = 'rgba(255, 255, 0, 0.35)';
-    ctx.lineWidth = 1.5;
-    for (const cell of pathCells) {
-      const cellX = cell.col * gs + ox;
-      const cellY = cell.row * gs + oy;
-      ctx.fillRect(cellX, cellY, gs, gs);
-      ctx.strokeRect(cellX + 0.5, cellY + 0.5, gs - 1, gs - 1);
-    }
-
-    // Dashed ruler line
-    ctx.strokeStyle = '#ffff00';
-    ctx.lineWidth = 3;
-    ctx.setLineDash([8, 4]);
-    ctx.beginPath();
-    ctx.moveTo(origin.x, origin.y);
-    ctx.lineTo(current.x, current.y);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Distance label â€” big pill above current position, with 3D elevation awareness
-    let displayDist: number;
-    if (climbDist > 0) {
-      const raw3D = Math.sqrt(totalDist * totalDist + climbDist * climbDist);
-      displayDist = Math.max(scaleVal, Math.round(raw3D / scaleVal) * scaleVal);
-    } else {
-      displayDist = totalDist;
-    }
-    let labelText = `${displayDist} ${scaleUnit}`;
-    if (climbDist > 0) {
-      labelText += ` (↕${climbDist}ft)`;
-    }
-    ctx.font = 'bold 22px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-
-    const labelX = current.x;
-    const labelY = current.y - gs * 0.8;
-
-    const metrics = ctx.measureText(labelText);
-    const pillPadX = 10;
-    const pillPadY = 5;
-    const pillW = metrics.width + pillPadX * 2;
-    const pillH = 24 + pillPadY * 2;
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.75)';
-    ctx.beginPath();
-    ctx.roundRect(labelX - pillW / 2, labelY - pillH / 2, pillW, pillH, 8);
-    ctx.fill();
-
-    ctx.strokeStyle = '#000000';
-    ctx.lineWidth = 4;
-    ctx.strokeText(labelText, labelX, labelY);
-
-    ctx.fillStyle = '#ffff00';
-    ctx.fillText(labelText, labelX, labelY);
-
-    ctx.restore();
+    const route = config.dragRuler as TokenDragRuler | undefined;
+    if (!route?.points) return;
+    drawTokenDragRoute(ctx, route, config.gridSizeH || config.gridSize || 70, config.scale?.value || 5, config.scale?.unit || 'feet');
   }
 
   private drawAoeEffect(ctx: CanvasRenderingContext2D, aoe: any, config: any) {
