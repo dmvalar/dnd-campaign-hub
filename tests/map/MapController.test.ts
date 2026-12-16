@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MapController, type MapHandle } from "../../src/map/MapController";
 import type { MarkerDefinition, MarkerReference } from "../../src/marker/MarkerTypes";
 import { authoringFixture } from "../automation/fixture";
+import { _flushMapSave, loadMapAnnotations, saveMapAnnotations } from "../../src/map/MapPersistence";
 
 const encounterPath = "ttrpgs/Keep/Encounter.md";
 
@@ -34,6 +35,50 @@ async function fixture(markers: MarkerReference[] = []) {
   const importTokens = () => controller.importEncounterTokens(handle.el, createPositioner);
   return { ...f, controller, handle, start, addDefinition, importTokens };
 }
+
+describe("quick token placement", () => {
+  it("arms only the chosen map's up-to-date renderer, rejecting changes from another renderer before the click", async () => {
+    const f = await fixture();
+    Object.assign(f.app.workspace, { iterateAllLeaves: () => {} });
+    const viewport = { isConnected: true, ownerDocument: {}, getClientRects: () => [1], scrollIntoView: vi.fn() } as unknown as HTMLElement;
+    const arm = vi.fn<NonNullable<MapHandle["quickPlacement"]>["arm"]>(() => vi.fn());
+    const oldArm = vi.fn(arm);
+    const otherArm = vi.fn(arm);
+    const { controller, handle } = f;
+    controller.register({ ...handle, mapId: "other-map", config: {}, quickPlacement: { viewport, loadedRevision: 0, arm: otherArm } });
+    controller.register({ ...handle, quickPlacement: { viewport, loadedRevision: 0, arm } });
+    controller.register({ ...handle, config: {}, quickPlacement: { viewport, loadedRevision: 0, arm: oldArm } });
+
+    const updatedWall = { id: "fresh-wall", start: { x: 0, y: 0 }, end: { x: 35, y: 35 } };
+    handle.config.walls = [updatedWall];
+    const el = { querySelector: () => null } as unknown as HTMLElement;
+    saveMapAnnotations(f.plugin, handle.config, el);
+    controller.recordMapSave(handle.mapId, handle.config);
+
+    const dmRequest = controller.startQuickTokenPlacement();
+    expect(controller.armQuickTokenPlacement(dmRequest, handle.mapId, "rival", "DM")).toBe(true);
+    expect(arm).toHaveBeenCalledWith("rival", "DM", expect.any(Function), expect.any(Function));
+    expect(oldArm).not.toHaveBeenCalled();
+    expect(otherArm).not.toHaveBeenCalled();
+    expect(arm.mock.calls[0]![2]()).toBe(true);
+    handle.config.markers.push(placed("rival-instance", "rival", { layer: "DM" }));
+    saveMapAnnotations(f.plugin, handle.config, el);
+    controller.recordMapSave(handle.mapId, handle.config);
+    await _flushMapSave(f.plugin, handle.mapId);
+    expect(await loadMapAnnotations(f.plugin, handle.mapId)).toMatchObject({
+      walls: [updatedWall], markers: [{ id: "rival-instance", layer: "DM" }],
+    });
+
+    const playerRequest = controller.startQuickTokenPlacement();
+    expect(controller.armQuickTokenPlacement(dmRequest, "other-map", "rival", "Player")).toBe(false);
+    expect(controller.armQuickTokenPlacement(playerRequest, handle.mapId, "rival", "Player")).toBe(true);
+    const playerClaim = arm.mock.calls[1]![2];
+    controller.recordMapSave(handle.mapId, {});
+    expect(playerClaim()).toBe(false);
+    controller.cancelQuickTokenPlacement();
+    expect(arm.mock.results[1]!.value).toHaveBeenCalledOnce();
+  });
+});
 
 describe("encounter token import", () => {
   it("invalidates a captured renderer even when its replacement has the same map and element", async () => {

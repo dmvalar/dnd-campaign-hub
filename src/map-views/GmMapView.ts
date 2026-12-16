@@ -1,4 +1,4 @@
-import { App, ItemView, WorkspaceLeaf } from "obsidian";
+import { Component, ItemView, WorkspaceLeaf } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { GM_MAP_VIEW_TYPE } from "../constants";
 
@@ -8,7 +8,8 @@ export class GmMapView extends ItemView {
   private notePath: string = '';
   private sourceConfig: string = '';
   private mapContainer: HTMLElement | null = null;
-  private _gmRendered: boolean = false; // Guard against double renderMap (setState + onOpen race)
+  private renderLifetime?: Component;
+  private renderTask?: Promise<void>;
 
   constructor(leaf: WorkspaceLeaf, plugin: DndCampaignHubPlugin) {
     super(leaf);
@@ -36,10 +37,7 @@ export class GmMapView extends ItemView {
     if (state.notePath) this.notePath = state.notePath;
     if (state.sourceConfig) this.sourceConfig = state.sourceConfig;
     await super.setState(state, result);
-    if (this.mapId && this.sourceConfig && !this._gmRendered && this.mapContainer) {
-      this._gmRendered = true;
-      await this.renderMap();
-    }
+    await this.ensureRendered();
   }
 
   getState() {
@@ -56,26 +54,39 @@ export class GmMapView extends ItemView {
     container.addClass('dnd-gm-map-container');
     this.mapContainer = container;
 
-    if (this.mapId && this.sourceConfig && !this._gmRendered) {
-      this._gmRendered = true;
-      await this.renderMap();
-    }
+    await this.ensureRendered();
+  }
+
+  private ensureRendered() {
+    if (!this.mapId || !this.sourceConfig || !this.mapContainer) return;
+    this.renderTask ??= this.renderMap();
+    return this.renderTask;
   }
 
   private async renderMap() {
     if (!this.mapContainer) return;
+    if (this.renderLifetime) this.removeChild(this.renderLifetime);
+    const lifetime = this.addChild(new Component());
+    this.renderLifetime = lifetime;
     this.mapContainer.empty();
 
     // Build a minimal MarkdownPostProcessorContext shim
     const ctx = {
       sourcePath: this.notePath || '',
       getSectionInfo: () => null,
-      addChild: (_child: any) => {},
+      addChild: (child: Component) => {
+        if (this.renderLifetime === lifetime) lifetime.addChild(child);
+        else {
+          child.load();
+          child.unload();
+        }
+      },
       frontmatter: undefined
     };
 
     // Render the full interactive GM map into this leaf's container
     await this.plugin.renderMapView(this.sourceConfig, this.mapContainer, ctx as any);
+    if (this.renderLifetime !== lifetime || !this.mapContainer) return;
 
     // Mark this container for side-leaf-specific CSS tweaks
     this.mapContainer.addClass('dnd-map-side-leaf');
@@ -95,12 +106,18 @@ export class GmMapView extends ItemView {
   }
 
   async reloadMapFromDisk(): Promise<void> {
-    if (!this.mapId || !this.sourceConfig) return;
-    this._gmRendered = true;
-    await this.renderMap();
+    const previous = this.renderTask;
+    await previous;
+    if (this.renderTask === previous && this.mapId && this.sourceConfig && this.mapContainer) {
+      this.renderTask = this.renderMap();
+    }
+    await this.renderTask;
   }
 
   async onClose() {
+    if (this.renderLifetime) this.removeChild(this.renderLifetime);
+    this.renderLifetime = undefined;
+    this.renderTask = undefined;
     // Remove from tracking set
     if (this.plugin._gmMapViews) {
       this.plugin._gmMapViews.delete(this);

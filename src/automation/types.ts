@@ -34,7 +34,9 @@ export interface AuthoringResult {
 }
 
 export type AuthoringOperationType = "create_monster" | "create_npc" | "create_adventure"
-  | "create_scene" | "create_encounter" | "create_map" | "create_session" | "create_campaign";
+  | "create_scene" | "create_encounter" | "create_map" | "create_session" | "create_campaign"
+  | "list_quick_add_token_widgets" | "create_quick_add_token_widget"
+  | "add_quick_add_tokens" | "remove_quick_add_tokens" | "reorder_quick_add_tokens";
 
 export interface AuthoringOperation {
   id: string;

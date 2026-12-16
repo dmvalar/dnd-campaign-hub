@@ -65,6 +65,14 @@ operations and 2 MiB. Existing notes are never replaced by create requests. Scop
 relationships to the explicit campaign and adventure. Duplicate scene/session
 numbers are rejected, never silently renumbered.
 
+Manage a scene's Quick Add Token reserves with these batch operations:
+list_quick_add_token_widgets, create_quick_add_token_widget, add_quick_add_tokens,
+remove_quick_add_tokens, reorder_quick_add_tokens. Fetch the relevant schemas with
+describe. Start with the exact scenePath from search. The first widget assigns a
+stable sceneId. Later requests can use sceneId even after a note rename. Results
+include the widget IDs and each reserve's saved marker order. To add a marker,
+use its ID from a character note or supply its exact, unique library name.
+
 On completed, use results.<operationId>.notePath, tokenId and mapId. Inspect warnings.
 Reusing the identical committed requestId replays its stored outcome without
 duplicating content. Corrected requests need a fresh requestId.

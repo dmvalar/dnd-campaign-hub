@@ -36,19 +36,24 @@ function hasMapId(source: string, mapId: string): boolean {
   }
 }
 
-export function removeMapCodeBlocks(document: string, mapId: string): string {
-  if (!mapId) return document;
+export interface StandaloneCodeBlock {
+  language: string;
+  start: number;
+  bodyStart: number;
+  bodyEnd: number;
+  end: number;
+  source: string;
+}
 
+export function* standaloneCodeBlocks(document: string): Generator<StandaloneCodeBlock> {
   const lines = /([^\r\n]*)(?:\r\n|[\r\n]|$)/g;
   const start = document.startsWith("\uFEFF") ? 1 : 0;
   lines.lastIndex = start;
 
-  let fence: { marker: string; start: number; bodyStart: number; isMap: boolean } | undefined;
+  let fence: { marker: string; start: number; bodyStart: number; language: string } | undefined;
   let literalEnd: RegExp | undefined;
   let commentEnd: CommentEnd | undefined;
   let listIndent = 0;
-  let preservedFrom = 0;
-  const preserved: string[] = [];
   let match: RegExpExecArray | null;
 
   while ((match = lines.exec(document)) && match[0]) {
@@ -73,10 +78,12 @@ export function removeMapCodeBlocks(document: string, mapId: string): string {
       const [, indent, marker, info] = delimiter;
       if (marker![0] !== fence.marker[0] || marker!.length < fence.marker.length || !blankLine.test(info!)) continue;
 
-      // Keep the closing line's line ending and every byte outside the block.
-      if (!indent && fence.isMap && hasMapId(document.slice(fence.bodyStart, match.index), mapId)) {
-        preserved.push(document.slice(preservedFrom, fence.start));
-        preservedFrom = match.index + line.length;
+      if (!indent && fence.language) {
+        yield {
+          language: fence.language, start: fence.start, bodyStart: fence.bodyStart,
+          bodyEnd: match.index, end: match.index + line.length,
+          source: document.slice(fence.bodyStart, match.index),
+        };
       }
       fence = undefined;
       continue;
@@ -95,7 +102,7 @@ export function removeMapCodeBlocks(document: string, mapId: string): string {
         start: match.index,
         bodyStart: lines.lastIndex,
         // Track indented fences as context and restrict edits to standalone fences.
-        isMap: !indent && /^[ \t]*dnd-map[ \t]*$/.test(info!),
+        language: indent ? "" : info!.trim(),
       };
       continue;
     }
@@ -121,6 +128,17 @@ export function removeMapCodeBlocks(document: string, mapId: string): string {
     if (literal && !literal.close.test(line)) literalEnd = literal.close;
   }
 
+}
+
+export function removeMapCodeBlocks(document: string, mapId: string): string {
+  if (!mapId) return document;
+  let preservedFrom = 0;
+  const preserved: string[] = [];
+  for (const block of standaloneCodeBlocks(document)) {
+    if (block.language !== "dnd-map" || !hasMapId(block.source, mapId)) continue;
+    preserved.push(document.slice(preservedFrom, block.start));
+    preservedFrom = block.end;
+  }
   preserved.push(document.slice(preservedFrom));
   return preserved.join("");
 }

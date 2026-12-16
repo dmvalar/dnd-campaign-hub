@@ -60,12 +60,23 @@ export interface MapHandle {
 	save: () => void;
 	/** The DOM element hosting this map (used by saveMapAnnotations). */
 	el: HTMLElement;
+	quickPlacement?: {
+		viewport: HTMLElement;
+		loadedRevision: number;
+		arm: (markerId: string, layer: "DM" | "Player", claim: () => boolean, finish: () => void) => () => void;
+	};
 }
 
 export class MapController {
 	private plugin: DndCampaignHubPlugin;
 	/** Currently registered map handle (only one map active at a time). */
 	private handle: MapHandle | null = null;
+	private placementMaps = new Set<MapHandle>();
+	private mapRevisions = new Map<string, number>();
+	private rendererRevisions = new WeakMap<object, number>();
+	private mapListeners = new Set<(mapId: string) => void>();
+	private cancelPlacement?: () => void;
+	private placementRequest = 0;
 	private initiativeBridge: MapInitiativeBridge;
 
 	constructor(plugin: DndCampaignHubPlugin) {
@@ -89,9 +100,75 @@ export class MapController {
 	 */
 	register(handle: MapHandle): () => void {
 		this.handle = handle;
+		if (handle.quickPlacement) {
+			this.placementMaps.add(handle);
+			if (!this.rendererRevisions.has(handle.config)) {
+				this.rendererRevisions.set(handle.config, handle.quickPlacement.loadedRevision);
+			}
+		}
 		return () => {
 			if (this.handle === handle) this.handle = null;
+			this.placementMaps.delete(handle);
 		};
+	}
+
+	getMapRevision(mapId: string): number {
+		return this.mapRevisions.get(mapId) ?? 0;
+	}
+
+	recordMapSave(mapId: string, config: object): void {
+		if (!mapId) return;
+		const revision = this.getMapRevision(mapId) + 1;
+		this.mapRevisions.set(mapId, revision);
+		this.rendererRevisions.set(config, revision);
+		for (const listener of this.mapListeners) listener(mapId);
+	}
+
+	onMapChange(listener: (mapId: string) => void): () => void {
+		this.mapListeners.add(listener);
+		return () => this.mapListeners.delete(listener);
+	}
+
+	/** Arm a connected renderer of this exact map only if it has the latest edits. */
+	armQuickTokenPlacement(request: number, mapId: string, markerId: string, layer: "DM" | "Player"): boolean {
+		if (!this.isQuickPlacementRequestCurrent(request)) return false;
+		const current = (handle: MapHandle) => handle.quickPlacement!.viewport.isConnected
+			&& this.rendererRevisions.get(handle.config) === this.getMapRevision(mapId);
+		const candidates = [...this.placementMaps].reverse().filter(handle => handle.mapId === mapId && current(handle));
+		const handle = candidates.find(candidate => candidate.quickPlacement!.viewport.getClientRects().length) ?? candidates[0];
+		if (!handle) return false;
+		const placement = handle.quickPlacement!;
+		this.plugin.app.workspace.iterateAllLeaves(leaf => {
+			if (leaf.view.containerEl.contains(placement.viewport)) {
+				this.plugin.app.workspace.setActiveLeaf(leaf, { focus: true });
+			}
+		});
+		placement.viewport.ownerDocument.defaultView?.focus();
+		placement.viewport.scrollIntoView({ block: "nearest" });
+		const cancel = placement.arm(markerId, layer, () => {
+			if (!current(handle)) return false;
+			this.handle = handle;
+			return true;
+		}, () => {
+			if (this.cancelPlacement === cancel) this.cancelPlacement = undefined;
+		});
+		this.cancelPlacement = cancel;
+		return true;
+	}
+
+	startQuickTokenPlacement(): number {
+		this.cancelQuickTokenPlacement();
+		return this.placementRequest;
+	}
+
+	isQuickPlacementRequestCurrent(request: number): boolean {
+		return this.placementRequest === request;
+	}
+
+	cancelQuickTokenPlacement(): void {
+		this.placementRequest++;
+		this.cancelPlacement?.();
+		this.cancelPlacement = undefined;
 	}
 
 	/* ═══════════════════════ Queries ═══════════════════════ */

@@ -1,4 +1,4 @@
-import { App, MarkdownRenderer, Menu, Modal, Notice, Setting, TFile, TFolder, WorkspaceLeaf, requestUrl } from "obsidian";
+import { App, MarkdownRenderChild, MarkdownRenderer, Menu, Modal, Notice, Setting, TFile, TFolder, WorkspaceLeaf, requestUrl } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { resolveEncounterPartyMembers } from "../encounter/renderEncounterView";
 import type { MapMediaElement } from "../constants";
@@ -247,6 +247,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			}
 
 			// Load full map data from JSON file (source of truth for all settings + annotations)
+			const loadedMapRevision = plugin.mapController.getMapRevision(config.mapId);
 			const savedData = await plugin.loadMapAnnotations(config.mapId);
 			
 			// Merge saved settings into config (JSON overrides code block)
@@ -9446,7 +9447,11 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			};
 
 			// Tool switching function
+			let quickPlacement: { markerId: string; layer: 'DM' | 'Player'; claim: () => boolean; finish: () => void } | undefined;
 			const setActiveTool = (tool: typeof activeTool) => {
+				const previousPlacement = quickPlacement;
+				quickPlacement = undefined;
+				previousPlacement?.finish();
 				activeTool = tool;
 
 				// Keep viewport focused so keyboard shortcuts keep working
@@ -10512,7 +10517,15 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
 					}
         } else if (activeTool === 'marker') {
-					if (!selectedMarkerId) {
+					const markerId = quickPlacement?.markerId ?? selectedMarkerId;
+					const placementLayer = quickPlacement?.layer ?? config.activeLayer ?? 'Player';
+					if (quickPlacement && (!quickPlacement.claim() || !plugin.markerLibrary.getMarker(markerId!))) {
+						setActiveTool('select');
+						new Notice('The map or marker changed. Choose the token again to place it.');
+						return;
+					}
+					if (quickPlacement) setActiveTool('select');
+					if (!markerId) {
 						new Notice('Please select a marker first');
 						return;
 					}
@@ -10520,7 +10533,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					// Snap position to grid center for creature-type markers
 					let placeX = mapPos.x;
 					let placeY = mapPos.y;
-					const mDef = plugin.markerLibrary.getMarker(selectedMarkerId);
+					const mDef = plugin.markerLibrary.getMarker(markerId);
 					if (mDef && ['player', 'npc', 'creature'].includes(mDef.type) && config.gridSize) {
 						const squares = CREATURE_SIZE_SQUARES[mDef.creatureSize || 'medium'] || 1;
 						const snapped = snapTokenToGrid(mapPos.x, mapPos.y, squares);
@@ -10531,10 +10544,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					// Create a marker reference
 					const markerRef: MarkerReference = {
 						id: `marker_inst_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-						markerId: selectedMarkerId,
+						markerId,
 						position: { x: placeX, y: placeY },
 						placedAt: Date.now(),
-						layer: config.activeLayer || 'Player'
+						layer: placementLayer
 					};
 					
 					// Auto-apply vision fields from marker definition if they exist
@@ -14921,17 +14934,51 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				syncPlayerView: () => (viewport as any)._syncPlayerView?.(),
 				save: () => plugin.saveMapAnnotations(config, el),
 				el,
+				quickPlacement: {
+					viewport, loadedRevision: loadedMapRevision,
+					arm: (markerId, layer, claim, onFinish) => {
+						setActiveTool('marker');
+						const cancel = () => {
+							if (quickPlacement?.finish === finish) setActiveTool('select');
+						};
+						const handleEscape = (event: KeyboardEvent) => {
+							if (event.key !== 'Escape' || event.defaultPrevented) return;
+							event.preventDefault();
+							event.stopPropagation();
+							cancel();
+						};
+						const ownerWindow = viewport.ownerDocument.defaultView;
+						const finish = () => {
+							ownerWindow?.removeEventListener('keydown', handleEscape, true);
+							onFinish();
+						};
+						quickPlacement = { markerId, layer, claim, finish };
+						ownerWindow?.addEventListener('keydown', handleEscape, true);
+						return cancel;
+					},
+				},
 			});
+			const releaseMap = () => {
+				quickPlacement?.finish();
+				quickPlacement = undefined;
+				unregisterMapController();
+			};
 			// Auto-unregister when the map DOM node is removed
 			const mcObserver = new MutationObserver(() => {
 				if (!viewport.isConnected) {
-					unregisterMapController();
+					releaseMap();
 					mcObserver.disconnect();
 				}
 			});
 			if (viewport.parentElement) {
 				mcObserver.observe(viewport.parentElement, { childList: true });
 			}
+			const lifecycle = new MarkdownRenderChild(el);
+			lifecycle.register(() => {
+				mcObserver.disconnect();
+				releaseMap();
+			});
+			ctx?.addChild?.(lifecycle);
 
 		} catch (error) {
 			console.error('Error rendering dnd-map:', error);
