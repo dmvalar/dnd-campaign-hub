@@ -7,6 +7,7 @@ import { parseYamlFrontmatter } from "../../src/utils/YamlFrontmatter";
 import { authoringFixture, fullBatch, monsterInput } from "./fixture";
 import type { TFile } from "obsidian";
 import { readFileSync } from "node:fs";
+import { MAP_SCHEMA_VERSION } from "../../src/map/MapFactory";
 
 describe("agent creation API", () => {
   it("validates the documented example adventure batch after supplying the campaign and image assets", async () => {
@@ -43,7 +44,7 @@ describe("agent creation API", () => {
     expect(fm("encounter").difficulty).toMatchObject({ enemy_count: 2, enemy_total_hp: 44, rating: expect.any(String) });
     const mapId = result.map!.mapId;
     const annotationPath = `.custom-obsidian/plugins/dnd-campaign-hub/map-annotations/${mapId}.json`;
-    expect(JSON.parse(f.storage.get(annotationPath)!)).toMatchObject({ mapId, schemaVersion: 4, imageFile: "Assets/goblin.png", dimensions: { width:1400, height:700 }, gridSize: 70, markers: [] });
+    expect(JSON.parse(f.storage.get(annotationPath)!)).toMatchObject({ mapId, schemaVersion: MAP_SCHEMA_VERSION, imageFile: "Assets/goblin.png", dimensions: { width:1400, height:700 }, gridSize: 70, markers: [] });
     expect(f.read(file("map"))).toContain(JSON.stringify({ mapId }, null, 2));
     expect(f.read(file("scene"))).toContain(JSON.stringify({ mapId }, null, 2));
     expect(f.plugin._pendingSaves.size).toBe(0);

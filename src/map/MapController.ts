@@ -19,6 +19,7 @@ import { Notice, TFile } from "obsidian";
 import { allocateCombatantIdentity, getCombatantBorderColor } from "../combat/combatantColors";
 import type { Combatant, CombatState } from "../combat/types";
 import { MapInitiativeBridge } from "./MapInitiativeBridge";
+import type { DimLightZone } from "./dimLightZones";
 
 /* ── Types exposed to consumers ── */
 
@@ -60,6 +61,7 @@ export interface MapHandle {
 	save: () => void;
 	/** The DOM element hosting this map (used by saveMapAnnotations). */
 	el: HTMLElement;
+	dimLightZonesChanged?: () => void;
 	quickPlacement?: {
 		viewport: HTMLElement;
 		loadedRevision: number;
@@ -127,6 +129,20 @@ export class MapController {
 	onMapChange(listener: (mapId: string) => void): () => void {
 		this.mapListeners.add(listener);
 		return () => this.mapListeners.delete(listener);
+	}
+
+	publishDimLightZones(mapId: string, zones: readonly DimLightZone[]) {
+		for (const handle of this.placementMaps) {
+			if (handle.mapId !== mapId || !handle.el.isConnected) continue;
+			handle.config.dimLightZones = structuredClone(zones);
+			try { handle.dimLightZonesChanged?.(); }
+			catch (error) { console.error("Could not redraw map dim-light zones", error); }
+		}
+		for (const view of this.plugin._playerMapViews ?? []) {
+			if (view.getMapId() !== mapId) continue;
+			try { view.updateDimLightZones(zones); }
+			catch (error) { console.error("Could not redraw projected dim-light zones", error); }
+		}
 	}
 
 	/** Arm a connected renderer of this exact map only if it has the latest edits. */

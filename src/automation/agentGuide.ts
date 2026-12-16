@@ -73,6 +73,14 @@ stable sceneId. Later requests can use sceneId even after a note rename. Results
 include the widget IDs and each reserve's saved marker order. To add a marker,
 use its ID from a character note or supply its exact, unique library name.
 
+Manage dim-light zones on a saved battlemap with list_dim_light_zones,
+create_dim_light_zone, edit_dim_light_zone and remove_dim_light_zone. Use
+the map or scene note's full mapPath and supply mapId if the note links several
+maps. Zone edits and removal use the stable zoneId returned by creation or
+listing. Use active to toggle a zone and points to replace its polygon. Points
+are ordered image coordinates in pixels from the top-left, and the polygon
+closes automatically. Results include the resulting zones.
+
 On completed, use results.<operationId>.notePath, tokenId and mapId. Inspect warnings.
 Reusing the identical committed requestId replays its stored outcome without
 duplicating content. Corrected requests need a fresh requestId.

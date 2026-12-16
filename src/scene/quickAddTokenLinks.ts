@@ -1,7 +1,6 @@
 import type { TFile } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
-import { parseMapCodeblockMarkdown, parseMapInlineMarkdown } from "../map/InlineMapBlock";
-import { standaloneCodeBlocks } from "../map-views/removeMapCodeBlocks";
+import { mapIdsInNote } from "../map/InlineMapBlock";
 import { resolveNoteReference } from "../session/adventureScenes";
 import { readSceneNote } from "./sceneNote";
 
@@ -19,26 +18,6 @@ function linkedNotes(plugin: DndCampaignHubPlugin, file: TFile, extra: unknown[]
     if (linked?.extension === "md" && linked !== file) notes.set(linked.path, linked);
   }
   return [...notes.values()];
-}
-
-function mapIdsInNote(content: string): Set<string> {
-  const ids = new Set<string>();
-  let previous = 0;
-  const prose: string[] = [];
-  for (const block of standaloneCodeBlocks(content)) {
-    prose.push(content.slice(previous, block.start));
-    previous = block.end;
-    if (block.language !== "dnd-map") continue;
-    const map = parseMapCodeblockMarkdown(block.source);
-    if (map) ids.add(map.mapId);
-  }
-  prose.push(content.slice(previous));
-  const html = prose.join("\n").replace(/<!--[^]*?(?:-->|$)|%%[^]*?(?:%%|$)/g, "");
-  for (const match of html.matchAll(/<button\b[^>]*\bdata-dnd-map=(?:"[^"]+"|'[^']+')[^>]*>/gi)) {
-    const map = parseMapInlineMarkdown(match[0]);
-    if (map) ids.add(map.mapId);
-  }
-  return ids;
 }
 
 export async function quickAddTargetMaps(plugin: DndCampaignHubPlugin, scene: TFile, content: string) {

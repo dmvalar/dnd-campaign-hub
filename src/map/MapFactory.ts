@@ -11,7 +11,7 @@
 
 // ── Schema version ───────────────────────────────────────────────────
 /** Bump this whenever the annotation shape changes. */
-export const MAP_SCHEMA_VERSION = 4;
+export const MAP_SCHEMA_VERSION = 5;
 
 // ── Canonical defaults ───────────────────────────────────────────────
 /**
@@ -59,6 +59,7 @@ export function getMapAnnotationDefaults(): Record<string, any> {
     fogOfWar: { enabled: false, regions: [] },
     walls: [],
     lightSources: [],
+    dimLightZones: [],
     tileElevations: {},
     difficultTerrain: {},
     envAssets: [],
@@ -107,6 +108,7 @@ export function normalizeMapAnnotations(raw: any): any {
 
   // Stamp the current schema version
   out.schemaVersion = MAP_SCHEMA_VERSION;
+  if (!Array.isArray(out.dimLightZones)) out.dimLightZones = [];
 
   // ── Strip runtime-only fields (prefixed with "_") from nested objects ──
   // These are set at render-time and must not leak into save files.

@@ -96,6 +96,12 @@ In Obsidian, run **Insert Quick Add Token widget** in a scene or use the scene's
 
 From the API, use an exact `scenePath`, a `sceneId` returned by an earlier call, or an unambiguous `sceneName`. Use a new request ID to read the current reserve, since reusing a completed batch ID returns its original receipt. Each mutation returns the widget state at that step in the batch. [Create and populate a reserve](../examples/agent-authoring/quick-add-token-batch.json)
 
+## Manage dim-light zones on a battlemap
+
+In the GM map, open **Background → Lights → Dim-light zone**. Click the vertices and close the polygon by clicking the first point or pressing Enter. Drag a vertex to reshape the zone. Right-click the zone to rename it, toggle it or delete it. Enable the map's regular fog and darkness for a dark environment outside the zones.
+
+Use `list_dim_light_zones`, `create_dim_light_zone`, `edit_dim_light_zone` and `remove_dim_light_zone` on a saved map. Supply the exact map or scene note's `mapPath` within the campaign, plus `mapId` if the note links several maps. The `points` array has 3–128 ordered vertices in image pixels from the top-left. The polygon closes automatically. Use the returned `zoneId` to edit or remove a zone. An edit can change `name`, `points` and `active`. Results include the zone state at that step of the batch. [Create and toggle a zone](../examples/agent-authoring/dim-light-zone-batch.json)
+
 ## Create a campaign
 
 1. Fetch the operation's schema. Over MCP, call `dnd_hub_describe` with `{"operation":"create_campaign"}`. [Describe request](../examples/agent-authoring/campaign-describe.json)

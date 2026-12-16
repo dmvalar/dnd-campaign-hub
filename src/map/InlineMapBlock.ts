@@ -1,6 +1,7 @@
 import { App, Modal, Notice } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { GM_MAP_VIEW_TYPE } from "../constants";
+import { standaloneCodeBlocks } from "../map-views/removeMapCodeBlocks";
 
 export interface InlineMapConfig {
   mapId: string;
@@ -241,6 +242,26 @@ export function parseMapInlineMarkdown(markdown: string): InlineMapConfig | null
   const htmlData = markdown.trim().match(/data-dnd-map=(?:"([^"]+)"|'([^']+)')/);
   const encodedData = htmlData?.[1] ?? htmlData?.[2];
   return encodedData ? parseMapInlineData(unescapeHtmlAttribute(encodedData)) : null;
+}
+
+export function mapIdsInNote(content: string): Set<string> {
+  const ids = new Set<string>();
+  let previous = 0;
+  const prose: string[] = [];
+  for (const block of standaloneCodeBlocks(content)) {
+    prose.push(content.slice(previous, block.start));
+    previous = block.end;
+    if (block.language !== "dnd-map") continue;
+    const map = parseMapCodeblockMarkdown(block.source);
+    if (map) ids.add(map.mapId);
+  }
+  prose.push(content.slice(previous));
+  const html = prose.join("\n").replace(/<!--[^]*?(?:-->|$)|%%[^]*?(?:%%|$)/g, "");
+  for (const match of html.matchAll(/<button\b[^>]*\bdata-dnd-map=(?:"[^"]+"|'[^']+')[^>]*>/gi)) {
+    const map = parseMapInlineMarkdown(match[0]);
+    if (map) ids.add(map.mapId);
+  }
+  return ids;
 }
 
 async function openInlineMap(plugin: DndCampaignHubPlugin, config: InlineMapConfig) {

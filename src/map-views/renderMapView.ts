@@ -1,3 +1,7 @@
+import { DimLightZoneEditor, dimLightToolName, dimLightDrawingHint } from "./DimLightZoneEditor";
+import { changeDimLightZones, DIM_LIGHT_OPACITY, type DimLightZone } from "../map/dimLightZones";
+import { drawDimLightZoneMask } from "./drawDimLightZones";
+import { replaceMapDimLightZones } from "../map/MapPersistence";
 import { ProjectionCameraControls } from "./ProjectionCameraControls";
 import type { PlayerMapView } from "./PlayerMapView";
 import { drawTokenDragRoute } from "./drawTokenDragRoute";
@@ -313,6 +317,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			
 			// Load light sources (Background layer only)
 			config.lightSources = savedData.lightSources || [];
+			config.dimLightZones = savedData.dimLightZones || [];
 			
 			// Load tile elevations (Background layer only)
 			config.tileElevations = savedData.tileElevations || {};
@@ -379,10 +384,11 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			}
 
 			// Tool state
-    let activeTool: 'pan' | 'select' | 'highlight' | 'draw' | 'ruler' | 'target-distance' | 'eraser' | 'move-grid' | 'marker' | 'aoe' | 'fog' | 'walls' | 'lights' | 'walllight-draw' | 'elevation-paint' | 'difficult-terrain' | 'player-view' | 'poi' | 'terrain-paint' | 'climate-paint' | 'hexcrawl-move' | 'set-start-hex' | 'hex-desc' | 'magic-wand' | 'env-asset' | 'room-annotation' = 'pan';
+    let activeTool: 'pan' | 'select' | 'highlight' | 'draw' | 'ruler' | 'target-distance' | 'eraser' | 'move-grid' | 'marker' | 'aoe' | 'fog' | 'walls' | 'lights' | 'dim-light-zone' | 'walllight-draw' | 'elevation-paint' | 'difficult-terrain' | 'player-view' | 'poi' | 'terrain-paint' | 'climate-paint' | 'hexcrawl-move' | 'set-start-hex' | 'hex-desc' | 'magic-wand' | 'env-asset' | 'room-annotation' = 'pan';
 		// Background editing view — controls which element type is prominent and interactable
 		type BackgroundEditView = 'all' | 'walls' | 'lights' | 'fog' | 'elevation' | 'difficult-terrain' | 'env-assets';
 		let backgroundEditView: BackgroundEditView = 'all';
+		let dimLightEditor: DimLightZoneEditor | undefined;
 		let selectedColor = '#ff0000';
 		let selectedMarkerId: string | null = null; // Currently selected marker from library
 		let draggingMarkerIndex = -1; // Index of marker being dragged (-1 = none)
@@ -2425,6 +2431,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		];
 		const setBackgroundEditView = (view: BackgroundEditView) => {
 			backgroundEditView = view;
+			if (view !== 'lights') dimLightEditor?.cancel();
 			for (const [k, chip] of Object.entries(bgViewChips)) {
 				chip.toggleClass('active', k === view);
 			}
@@ -2953,6 +2960,18 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			lightsPicker.addClass('hidden');
 			setActiveTool('walllight-draw');
 		});
+		const dimLightBtn = lightsPicker.createEl('button', {
+			cls: 'dnd-fog-action-btn',
+			text: dimLightToolName(),
+			attr: { title: dimLightToolName(), 'aria-label': dimLightToolName() },
+		});
+		dimLightBtn.addEventListener('click', event => {
+			event.stopPropagation();
+			setActiveTool('dim-light-zone');
+			viewport.focus();
+			new Notice(dimLightDrawingHint());
+		});
+
 		// Clear All Lights button
 		const clearLightsBtn = lightsPicker.createEl('button', {
 			cls: 'dnd-map-aoe-shape-btn dnd-fog-action-btn',
@@ -3441,7 +3460,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						tunnelsSectionHeader.removeClass('collapsed');
 						tunnelsContent.removeClass('collapsed');
 					}
-					if (layer !== 'Background' && (activeTool === 'fog' || activeTool === 'walls' || activeTool === 'lights' || activeTool === 'walllight-draw' || activeTool === 'elevation-paint' || activeTool === 'difficult-terrain' || activeTool === 'env-asset')) {
+					if (layer !== 'Background' && (activeTool === 'fog' || activeTool === 'walls' || activeTool === 'lights' || activeTool === 'dim-light-zone' || activeTool === 'walllight-draw' || activeTool === 'elevation-paint' || activeTool === 'difficult-terrain' || activeTool === 'env-asset')) {
 						setActiveTool('pan');
 					}
 					// Terrain/climate canvas follows Background layer visibility
@@ -3601,7 +3620,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			markers: config.markers, drawings: config.drawings,
 			highlights: config.highlights, aoeEffects: config.aoeEffects,
 			fogOfWar: config.fogOfWar, walls: config.walls,
-			lightSources: config.lightSources, tunnels: config.tunnels,
+			lightSources: config.lightSources, dimLightZones: config.dimLightZones, tunnels: config.tunnels,
 			poiReferences: config.poiReferences, gridType: config.gridType,
 			gridSize: config.gridSize,
 			gridSizeW: config.gridSizeW,
@@ -4048,6 +4067,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					fogOfWar: config.fogOfWar,
 					walls: config.walls,
 					lightSources: config.lightSources,
+					dimLightZones: config.dimLightZones,
 					tunnels: config.tunnels,
 					poiReferences: config.poiReferences,
 					gridType: config.gridType,
@@ -4217,6 +4237,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						fogOfWar: config.fogOfWar,
 						walls: config.walls,
 						lightSources: config.lightSources,
+					dimLightZones: config.dimLightZones,
 						tunnels: config.tunnels,
 						poiReferences: config.poiReferences,
 						gridType: config.gridType,
@@ -4347,7 +4368,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		let startX = 0;
 		let startY = 0;
 		// Middle mouse button temporary pan state
-		let previousToolBeforePan: 'pan' | 'select' | 'highlight' | 'draw' | 'ruler' | 'target-distance' | 'eraser' | 'move-grid' | 'marker' | 'aoe' | 'fog' | 'walls' | 'lights' | 'walllight-draw' | 'elevation-paint' | 'difficult-terrain' | 'player-view' | 'poi' | 'terrain-paint' | 'climate-paint' | 'hexcrawl-move' | 'set-start-hex' | 'hex-desc' | 'magic-wand' | 'env-asset' | 'room-annotation' | null = null;
+		let previousToolBeforePan: 'pan' | 'select' | 'highlight' | 'draw' | 'ruler' | 'target-distance' | 'eraser' | 'move-grid' | 'marker' | 'aoe' | 'fog' | 'walls' | 'lights' | 'dim-light-zone' | 'walllight-draw' | 'elevation-paint' | 'difficult-terrain' | 'player-view' | 'poi' | 'terrain-paint' | 'climate-paint' | 'hexcrawl-move' | 'set-start-hex' | 'hex-desc' | 'magic-wand' | 'env-asset' | 'room-annotation' | null = null;
 		let isTemporaryPan = false;
 		let gridCanvas: HTMLCanvasElement | null = null;
 		let terrainCanvas: HTMLCanvasElement | null = null;
@@ -6880,6 +6901,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						ctx.stroke();
 					}
 				}
+				if (config.activeLayer === 'Background' && backgroundEditView === 'lights') dimLightEditor?.draw(ctx);
 			};
 
 			// Function to draw a hex highlight
@@ -8640,6 +8662,17 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				fogCtx.fillStyle = '#000000';
 				fogCtx.fillRect(0, 0, w, h);
 
+				if (config.dimLightZones.some((zone: DimLightZone) => zone.active)) {
+					const zoneMask = _canvasPool.acquire(w, h);
+					drawDimLightZoneMask(zoneMask.getContext('2d')!, config.dimLightZones);
+					fogCtx.save();
+					fogCtx.globalCompositeOperation = 'destination-out';
+					fogCtx.globalAlpha = 1 - DIM_LIGHT_OPACITY;
+					fogCtx.drawImage(zoneMask, 0, 0);
+					fogCtx.restore();
+					_canvasPool.release(zoneMask);
+				}
+
 				// --- Phase 2: Light colour overlay canvas ---
 				const colorCanvas = _canvasPool.acquire(w, h);
 				const colCtx = colorCanvas.getContext('2d');
@@ -9070,6 +9103,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			// Tool switching function
 			let quickPlacement: { markerId: string; layer: 'DM' | 'Player'; claim: () => boolean; finish: () => void } | undefined;
 			const setActiveTool = (tool: typeof activeTool) => {
+				if (tool !== 'dim-light-zone') dimLightEditor?.cancel();
 				finishTokenDrag(false);
 				cameraControls?.endDrag();
 				const previousPlacement = quickPlacement;
@@ -9084,7 +9118,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				// Auto-switch background edit view when picking a background tool
 				const bgToolViewMap: Record<string, BackgroundEditView> = {
 					'walls': 'walls', 'magic-wand': 'walls',
-					'lights': 'lights', 'walllight-draw': 'lights', 'fog': 'fog',
+					'lights': 'lights', 'dim-light-zone': 'lights', 'walllight-draw': 'lights', 'fog': 'fog',
 					'elevation-paint': 'elevation',
 					'difficult-terrain': 'difficult-terrain',
 					'env-asset': 'env-assets',
@@ -9248,6 +9282,9 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					viewport.style.cursor = 'crosshair';
 					viewport.focus();
 					new Notice('Lights Mode: Click to place light source, use picker to select type', 4000);
+				} else if (tool === 'dim-light-zone') {
+					lightsBtn.addClass('active');
+					viewport.style.cursor = 'crosshair';
 				} else if (tool === 'walllight-draw') {
 					lightsBtn.addClass('active');
 					viewport.style.cursor = 'crosshair';
@@ -9554,6 +9591,25 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
       // Used to compute scale that fits the rotated rectangle into the player viewport
 			const isLightsView = () => config.activeLayer === 'Background' && backgroundEditView === 'lights';
 
+			dimLightEditor = new DimLightZoneEditor(
+				plugin.app, () => config.dimLightZones,
+				() => ({ width: img.naturalWidth || config.dimensions?.width, height: img.naturalHeight || config.dimensions?.height }),
+				() => Math.max(7, 9 / scale), redrawAnnotations,
+				async (change, original) => {
+					try {
+						const before: DimLightZone[] = config.dimLightZones;
+						if (original && JSON.stringify(before.find(zone => zone.id === original.id)) !== JSON.stringify(original)) {
+							throw new Error("This dim-light zone changed. Open it again to edit the current version.");
+						}
+						const after = changeDimLightZones(before, change, { width: img.naturalWidth, height: img.naturalHeight });
+						await replaceMapDimLightZones(plugin, config.mapId, before, after);
+						return true;
+					} catch (error) {
+						new Notice(error instanceof Error ? error.message : String(error));
+						return false;
+					}
+				},
+			);
 			const findMapLight = (point: MapPoint): number => {
 				for (let index = config.lightSources.length - 1; index >= 0; index--) {
 					const light = config.lightSources[index];
@@ -9656,6 +9712,12 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					return;
 				}
 				
+				if (isLightsView() && activeTool === 'dim-light-zone') {
+					dimLightEditor?.mouseDown(mapPos, true);
+					e.preventDefault();
+					return;
+				}
+
 				if (isLightsView() && activeTool !== 'player-view' && activeTool !== 'walllight-draw') {
 					const lightIndex = findMapLight(mapPos);
 					if (lightIndex >= 0) {
@@ -9663,6 +9725,12 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						e.preventDefault();
 						return;
 					}
+				}
+
+				if (isLightsView() && (activeTool === 'pan' || activeTool === 'select' || activeTool === 'lights')
+					&& dimLightEditor?.mouseDown(mapPos, false)) {
+					e.preventDefault();
+					return;
 				}
 
 				if (activeTool === 'pan') {
@@ -10705,6 +10773,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 
 			viewport.addEventListener('mousemove', (e: MouseEvent) => {
 				const mapPos = screenToMap(e.clientX, e.clientY);
+				if (isLightsView() && !isTemporaryPan && dimLightEditor?.mouseMove(mapPos)) return;
+
 				
 				// Handle temporary pan from middle mouse button
 				if (isTemporaryPan && isDragging) {
@@ -11118,6 +11188,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			});
 
 			viewport.addEventListener('mouseup', (e: MouseEvent) => {
+				if (e.button === 0 && dimLightEditor?.mouseUp()) return;
 				if (tokenDrag && e.button !== 0 && !isTemporaryPan) return;
 				// Handle middle mouse button release - restore previous tool
 				if (e.button === 1 && isTemporaryPan) {
@@ -11474,6 +11545,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 
 			viewport.addEventListener('mouseleave', () => {
 				cameraControls?.endDrag();
+				dimLightEditor?.cancel(true);
 				if (activeTool === 'pan' && isDragging) {
 					isDragging = false;
 					viewport.style.cursor = 'grab';
@@ -11570,6 +11642,15 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				// Skip tool shortcuts when an input/textarea is focused
 				const tag = (e.target as HTMLElement)?.tagName;
 				if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || pvDropdown.contains(e.target as Node)) return;
+
+				if (dimLightEditor?.hasDraft() || dimLightEditor?.isDragging()) {
+					if (e.key === 'Escape') dimLightEditor.cancel();
+					else if (e.key === 'Enter' && dimLightEditor.hasDraft()) dimLightEditor.finishDraft();
+					else return;
+					e.preventDefault();
+					e.stopPropagation();
+					return;
+				}
 
 				if (tokenDrag) {
 					if (e.key === 'Escape') {
@@ -12133,11 +12214,20 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				const mapPos = screenToMap(e.clientX, e.clientY);
 
 				if (isLightsView()) {
+					if (activeTool === 'dim-light-zone' && dimLightEditor?.contextMenu(mapPos, true)) {
+						e.preventDefault();
+						return;
+					}
 					const lightIndex = findMapLight(mapPos);
 					if (lightIndex >= 0) {
 						showMapLightContextMenu(e, lightIndex);
 						return;
 					}
+				}
+
+				if (isLightsView() && dimLightEditor?.contextMenu(mapPos, true)) {
+					e.preventDefault();
+					return;
 				}
 
 				const hitRoomAnnotation = findRoomAnnotationAtPoint(mapPos.x, mapPos.y);
@@ -14026,6 +14116,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			const unregisterMapController = plugin.mapController.register({
 				mapId: config.mapId || resourcePath,
 				config,
+				dimLightZonesChanged: redrawAnnotations,
 				redrawAnnotations: () => {
 					redrawAnnotations();
 					refreshEncounterLink();
@@ -14064,6 +14155,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			ownerWindow?.addEventListener('blur', cancelDragOnBlur);
 			const releaseMap = () => {
 				dismissLightMenu?.();
+				dimLightEditor?.cancel();
 				ownerWindow?.removeEventListener('blur', cancelDragOnBlur);
 				finishTokenDrag(false, true);
 				_cancelPendingAutoPan();

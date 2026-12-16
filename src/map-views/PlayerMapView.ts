@@ -1,5 +1,7 @@
 import { drawTokenDragRoute } from "./drawTokenDragRoute";
 import type { TokenDragRuler } from "../map/tokenDragRoute";
+import { DIM_LIGHT_OPACITY, mixDimLightZoneDigest, type DimLightZone } from "../map/dimLightZones";
+import { drawDimLightObscurers, drawDimLightZoneMask } from "./drawDimLightZones";
 import { App, ItemView, Notice, WorkspaceLeaf } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { PLAYER_MAP_VIEW_TYPE } from "../constants";
@@ -453,6 +455,10 @@ export class PlayerMapView extends ItemView {
     this.syncCanvasToImage?.();
   }
 
+  updateDimLightZones(zones: readonly DimLightZone[]) {
+    if (this.mapConfig) this.updateMapData({ ...this.mapConfig, dimLightZones: structuredClone(zones) });
+  }
+
   /**
    * Swap the displayed map without destroying the window.
    * Used by the projection system for seamless map transitions: the player
@@ -649,6 +655,7 @@ export class PlayerMapView extends ItemView {
     }
 
     // Light sources
+    mixDimLightZoneDigest(c.dimLightZones, s);
     const lights: any[] = c.lightSources || [];
     n(lights.length);
     for (let i = 0; i < lights.length; i++) {
@@ -2783,6 +2790,9 @@ export class PlayerMapView extends ItemView {
         this.drawWallOcclusion(ctx, _logicalW, _logicalH, config, visionRelevantTokens, sightBlockingWalls);
       }
     }
+    if (!hasFogGlobal && config.dimLightZones?.some((zone: DimLightZone) => zone.active)) {
+      this.drawFogOfWar(ctx, _logicalW, _logicalH, config, getBlockingWalls, true);
+    }
 
     // Redraw tunnel paths ON TOP of fog for underground players
     // This allows them to see the tunnel while surface is covered in fog
@@ -4518,6 +4528,7 @@ export class PlayerMapView extends ItemView {
     }
 
     // Standalone light sources
+    mixDimLightZoneDigest(config.dimLightZones, s);
     const lights: any[] = config.lightSources || [];
     n(lights.length);
     for (let i = 0; i < lights.length; i++) {
@@ -4534,8 +4545,10 @@ export class PlayerMapView extends ItemView {
     for (let i = 0; i < regions.length; i++) {
       const r = regions[i];
       if (r.type) s(r.type);
+      if (r.shape) s(r.shape);
       n(r.x || r.cx || 0); n(r.y || r.cy || 0);
       n(r.width || r.radius || 0); n(r.height || 0);
+      if (r.points) s(JSON.stringify(r.points));
     }
 
     // Grid + scale (affects pixelsPerFoot)
@@ -4554,7 +4567,8 @@ export class PlayerMapView extends ItemView {
     ctx: CanvasRenderingContext2D,
     w: number, h: number,
     config: any,
-    getBlockingWalls: () => SightBlockingWalls
+    getBlockingWalls: () => SightBlockingWalls,
+    daylightOutsideZones = false,
   ) {
     const isDragging = !!config.draggingMarkerId;
     const _freezeFlicker = isDragging;
@@ -4602,7 +4616,7 @@ export class PlayerMapView extends ItemView {
     }
 
     // ── Fog atlas cache: skip when the digest is unchanged ──
-    const _fogDigest = this._computeFogDigest(config, w, h, _freezeFlicker);
+    const _fogDigest = this._computeFogDigest(config, w, h, _freezeFlicker) + (daylightOutsideZones ? ":local" : "");
     if (_fogDigest === this._fogAtlasKey && this._fogAtlasCanvas &&
         this._fogAtlasW === w && this._fogAtlasH === h) {
       ctx.drawImage(this._fogAtlasCanvas, 0, 0);
@@ -4653,7 +4667,7 @@ export class PlayerMapView extends ItemView {
     const _mdCtx = _mdMask.getContext('2d');
     if (_mdCtx) {
       _mdCtx.clearRect(0, 0, w, h);
-      for (const region of (config.fogOfWar.regions || [])) {
+      for (const region of (config.fogOfWar?.regions || [])) {
         if (region.type === 'magic-darkness') {
           _hasMagicDarkness = true;
           _mdCtx.globalCompositeOperation = 'source-over';
@@ -4776,8 +4790,9 @@ export class PlayerMapView extends ItemView {
     const playerVisionCanvas = _canvasPool.acquire(w, h);
     const playerVisionCtx = playerVisionCanvas.getContext('2d');
     
-    if (playerVisionCtx && playerTokens.length > 0) {
+    if (playerVisionCtx) {
       playerVisionCtx.fillStyle = 'white';
+      if (daylightOutsideZones && !playerTokens.length) playerVisionCtx.fillRect(0, 0, w, h);
       playerTokens.forEach((pt: any) => {
         // Normal vision extends very far (simulate infinite by using large radius)
         const normalVisionRadius = 10000; // px, effectively infinite
@@ -4796,6 +4811,35 @@ export class PlayerMapView extends ItemView {
           }
         }
       });
+    }
+
+    // Treat ambient zones as locally dim light. The same wall-limited normal
+    // vision mask used by point lights clips the polygon before it reveals fog.
+    const dimZones: DimLightZone[] = (config.dimLightZones ?? []).filter((zone: DimLightZone) => zone.active);
+    const dimZoneMask = dimZones.length ? _canvasPool.acquire(w, h) : null;
+    const visibleDimMask = dimZoneMask ? _canvasPool.acquire(w, h) : null;
+    const obscuredDimMask = dimZoneMask && config.fogOfWar?.enabled
+      && config.fogOfWar.regions?.some((region: any) => region.type === "hide") ? _canvasPool.acquire(w, h) : null;
+    if (dimZoneMask && visibleDimMask) {
+      const zoneCtx = dimZoneMask.getContext('2d')!;
+      const visibleCtx = visibleDimMask.getContext('2d')!;
+      drawDimLightZoneMask(zoneCtx, dimZones);
+      visibleCtx.drawImage(dimZoneMask, 0, 0);
+      visibleCtx.globalCompositeOperation = 'destination-in';
+      visibleCtx.drawImage(playerVisionCanvas, 0, 0);
+      if (obscuredDimMask) {
+        const obscuredCtx = obscuredDimMask.getContext('2d')!;
+        drawDimLightObscurers(obscuredCtx, config.fogOfWar.regions);
+        obscuredCtx.globalCompositeOperation = 'destination-in';
+        obscuredCtx.drawImage(dimZoneMask, 0, 0);
+        visibleCtx.globalCompositeOperation = 'destination-out';
+        visibleCtx.drawImage(obscuredDimMask, 0, 0);
+      }
+      fogCtx.globalCompositeOperation = 'destination-out';
+      fogCtx.globalAlpha = 1 - DIM_LIGHT_OPACITY;
+      fogCtx.drawImage(visibleDimMask, 0, 0);
+      fogCtx.globalAlpha = 1;
+      fogCtx.globalCompositeOperation = 'source-over';
     }
     
     // Create player DARKVISION mask (for grayscale overlay later)
@@ -5089,6 +5133,7 @@ export class PlayerMapView extends ItemView {
       if (_allLightsMask) {
         grayCtx.drawImage(_allLightsMask, 0, 0);
       }
+      if (visibleDimMask) grayCtx.drawImage(visibleDimMask, 0, 0);
 
       // Truesight sees through darkness without the darkvision grayscale tint.
       if (playerTruesightCtx) {
@@ -5283,6 +5328,20 @@ export class PlayerMapView extends ItemView {
     } else {
     }
 
+    // A deliberate hide over a zone still covers the zone after lighting.
+    if (obscuredDimMask) {
+      const hiddenCtx = obscuredDimMask.getContext('2d')!;
+      hiddenCtx.globalCompositeOperation = 'source-in';
+      hiddenCtx.fillStyle = '#000';
+      hiddenCtx.fillRect(0, 0, w, h);
+      _fogCompCtx.drawImage(obscuredDimMask, 0, 0);
+    }
+    if (daylightOutsideZones && dimZoneMask) {
+      _fogCompCtx.globalCompositeOperation = 'destination-in';
+      _fogCompCtx.drawImage(dimZoneMask, 0, 0);
+      _fogCompCtx.globalCompositeOperation = 'source-over';
+    }
+
     // ── Blit composite to main canvas + cache for future frames ──
     ctx.drawImage(_fogComp, 0, 0);
 
@@ -5305,7 +5364,8 @@ export class PlayerMapView extends ItemView {
 
     _canvasPool.release(_fogComp);
     _canvasPool.release(_mdMask);
-    _canvasPool.releaseAll(playerVisionCanvas, playerDarkvisionCanvas, playerTruesightCanvas, grayscaleCanvas, _allLightsMask);
+    _canvasPool.releaseAll(playerVisionCanvas, playerDarkvisionCanvas, playerTruesightCanvas, grayscaleCanvas,
+      _allLightsMask, dimZoneMask, visibleDimMask, obscuredDimMask);
   }
 
   /**
