@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  TokenDragRoute, movementWallBlocks, nextTunnelDragIndex, tokenLattice, tokenSweepBlocked, traceGridDrag, tunnelSweepBlocked,
+  TokenDragRoute, movementWallBlocks, nextTunnelDragIndex, surfaceTokenCollisionRadius, tokenLattice, tokenSweepBlocked,
+  traceGridDrag, tunnelSweepBlocked,
   type MapPoint, type MovementWall,
 } from "../../src/map/tokenDragRoute";
 import { beginTokenDragPreview } from "../../src/map/tokenDragPreview";
@@ -11,7 +12,7 @@ const grid = { width: 70, height: 70, offsetX: 0, offsetY: 0 };
 const point = (x: number, y: number) => ({ x, y });
 const wall = (x: number, y1: number, y2: number): MovementWall => ({ start: point(x, y1), end: point(x, y2) });
 
-function drag(origin: MapPoint, walls: MovementWall[] = [], size = 1, radius = size * 31.5) {
+function drag(origin: MapPoint, walls: MovementWall[] = [], size = 1, radius = surfaceTokenCollisionRadius(grid, size)) {
   const route = new TokenDragRoute(origin);
   const lattice = tokenLattice(grid, size);
   return {
@@ -26,6 +27,29 @@ function drag(origin: MapPoint, walls: MovementWall[] = [], size = 1, radius = s
 }
 
 describe("token drag route", () => {
+  it("lets a single-cell token squeeze along a winding passage smaller than its drawn diameter", () => {
+    const walls = [
+      { start: point(0, 21), end: point(154, 21) },
+      { start: point(154, 21), end: point(154, 126) },
+      { start: point(0, 49), end: point(126, 49) },
+      { start: point(126, 49), end: point(126, 126) },
+    ];
+    const medium = drag(point(35, 35), walls);
+    medium.move(point(140, 35));
+    expect(medium.route.current).toEqual(point(105, 35));
+    // A fast sweep through the inner corner must still stop.
+    medium.move(point(105, 105));
+    expect(medium.route.current).toEqual(point(105, 35));
+
+    const straight = [walls[0]!, walls[2]!];
+    const squashed = drag(point(35, 35), straight);
+    squashed.move(point(105, 35));
+    expect(squashed.measure()).toMatchObject({ points: [point(35, 35), point(105, 35)], totalDist: 5 });
+    const wide = drag(point(0, 35), straight, 2);
+    wide.move(point(70, 35));
+    expect(wide.route.current).toEqual(point(0, 35));
+  });
+
   it("follows a manually dragged detour around a wall and trims the route when retracing it", () => {
     const start = point(105, 35);
     const movement = drag(start, [wall(140, 0, 140)]);

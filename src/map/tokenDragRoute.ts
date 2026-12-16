@@ -47,6 +47,11 @@ export function snapTokenPoint(point: MapPoint, lattice: TokenLattice): MapPoint
   return latticePoint(latticeCell(point, lattice), lattice);
 }
 
+/** A one-cell token can squeeze through a legal centerline in a narrow passage. */
+export function surfaceTokenCollisionRadius(grid: MovementGrid, sizeSquares = 1): number {
+  return sizeSquares > 1 ? sizeSquares * (grid.width + grid.height) / 2 * 0.45 : 0;
+}
+
 function* gridSteps(from: MapPoint, to: MapPoint): Generator<MapPoint> {
   const dx = to.x - from.x;
   const dy = to.y - from.y;

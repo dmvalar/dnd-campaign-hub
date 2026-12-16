@@ -4,7 +4,7 @@ import { drawTokenDragRoute } from "./drawTokenDragRoute";
 import { beginTokenDragPreview, withoutTokenDragPreview } from "../map/tokenDragPreview";
 import {
   TokenDragRoute, dragSamples, movementWallBlocks, nextTunnelDragIndex, sameMapPoint, segmentsIntersect,
-  snapTokenPoint, tokenLattice, tokenSweepBlocked, traceGridDrag, tunnelSweepBlocked,
+  snapTokenPoint, surfaceTokenCollisionRadius, tokenLattice, tokenSweepBlocked, traceGridDrag, tunnelSweepBlocked,
   type MapPoint, type TokenDragRuler,
 } from "../map/tokenDragRoute";
 import { App, MarkdownRenderChild, MarkdownRenderer, Menu, Modal, Notice, Setting, TFile, TFolder, WorkspaceLeaf, requestUrl } from "obsidian";
@@ -8168,7 +8168,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					const onSurface = marker.layer !== 'DM' && !marker.elevation?.isBurrowing;
 					const walls = onSurface && (drag.creatureSize !== undefined || markerMovementBlockedByWalls(marker))
 						? getMovementWallSegments() : [];
-					const radius = getPlacedMarkerRadius(marker);
+					const radius = surfaceTokenCollisionRadius(grid, drag.creatureSize);
 					const blocked = (from: MapPoint, to: MapPoint) => tokenSweepBlocked(from, to, radius, walls);
 					if (drag.lattice) traceGridDrag(previous, target, drag.lattice, blocked, point => drag.route.visit(point));
 					else {
