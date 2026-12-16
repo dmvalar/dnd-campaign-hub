@@ -19,6 +19,9 @@ import { Notice, TFile } from "obsidian";
 import { allocateCombatantIdentity, getCombatantBorderColor } from "../combat/combatantColors";
 import type { Combatant, CombatState } from "../combat/types";
 import { MapInitiativeBridge } from "./MapInitiativeBridge";
+import type { DimLightZone } from "./dimLightZones";
+import { storedTokenLight, writeTokenLight, type TokenLight, type TokenLightTarget } from "./tokenLight";
+import { withoutTokenDragPreview } from "./tokenDragPreview";
 
 /* ── Types exposed to consumers ── */
 
@@ -42,6 +45,9 @@ interface ImportTokensResult {
 type PlacePosition = (sizeSquares: number) => MarkerReference["position"];
 type TokenSource = Pick<Combatant, "name" | "tokenId" | "notePath"> & { player?: boolean; friendly?: boolean };
 type MapMarker = MarkerReference & { tokenGroup?: { members?: MarkerReference[] } };
+type TokenLayerMarker = Pick<MapMarker, "id" | "layer" | "tokenGroup">;
+type TokenLayerSnapshot = Set<string> | "loading" | "unavailable";
+export type MapTokenVisibility = "visible" | "dm" | "loading" | "unavailable";
 
 /**
  * Live map registered by renderMapView.
@@ -60,6 +66,8 @@ export interface MapHandle {
 	save: () => void;
 	/** The DOM element hosting this map (used by saveMapAnnotations). */
 	el: HTMLElement;
+	dimLightZonesChanged?: () => void;
+	tokenLightChanged?: (instanceId: string, light: TokenLight | undefined) => void;
 	quickPlacement?: {
 		viewport: HTMLElement;
 		loadedRevision: number;
@@ -75,6 +83,8 @@ export class MapController {
 	private mapRevisions = new Map<string, number>();
 	private rendererRevisions = new WeakMap<object, number>();
 	private mapListeners = new Set<(mapId: string) => void>();
+	private tokenLayerSnapshots = new Map<string, TokenLayerSnapshot>();
+	private tokenLayerListeners = new Set<(mapId: string) => void>();
 	private cancelPlacement?: () => void;
 	private placementRequest = 0;
 	private initiativeBridge: MapInitiativeBridge;
@@ -106,6 +116,10 @@ export class MapController {
 				this.rendererRevisions.set(handle.config, handle.quickPlacement.loadedRevision);
 			}
 		}
+		if (handle.mapId && Array.isArray(handle.config.markers)
+			&& (!handle.quickPlacement || handle.quickPlacement.loadedRevision === this.getMapRevision(handle.mapId))) {
+			this.updateTokenLayers(handle.mapId, handle.config.markers);
+		}
 		return () => {
 			if (this.handle === handle) this.handle = null;
 			this.placementMaps.delete(handle);
@@ -121,12 +135,99 @@ export class MapController {
 		const revision = this.getMapRevision(mapId) + 1;
 		this.mapRevisions.set(mapId, revision);
 		this.rendererRevisions.set(config, revision);
+		if ("markers" in config && Array.isArray(config.markers)) this.updateTokenLayers(mapId, config.markers);
 		for (const listener of this.mapListeners) listener(mapId);
 	}
 
 	onMapChange(listener: (mapId: string) => void): () => void {
 		this.mapListeners.add(listener);
 		return () => this.mapListeners.delete(listener);
+	}
+
+	onTokenVisibilityChange(listener: (mapId: string) => void): () => void {
+		this.tokenLayerListeners.add(listener);
+		return () => this.tokenLayerListeners.delete(listener);
+	}
+
+	getTokenVisibility(mapId: string, instanceId: string): MapTokenVisibility {
+		const snapshot = this.tokenLayerSnapshots.get(mapId);
+		if (snapshot instanceof Set) return snapshot.has(instanceId) ? "dm" : "visible";
+		if (snapshot) return snapshot;
+		if (!/^[A-Za-z0-9_-]+$/.test(mapId)) return "unavailable";
+		this.tokenLayerSnapshots.set(mapId, "loading");
+		void this.loadTokenLayers(mapId);
+		return "loading";
+	}
+
+	private async loadTokenLayers(mapId: string): Promise<void> {
+		try {
+			const map = await this.plugin.loadMapAnnotations(mapId);
+			// An open renderer may have published fresher layers during this read.
+			if (this.tokenLayerSnapshots.get(mapId) !== "loading") return;
+			if (Array.isArray(map.markers)) {
+				this.updateTokenLayers(mapId, map.markers);
+				return;
+			}
+		} catch (error) {
+			console.error("[MapController] Could not read token layers", error);
+		}
+		if (this.tokenLayerSnapshots.get(mapId) !== "loading") return;
+		this.tokenLayerSnapshots.set(mapId, "unavailable");
+		this.emitTokenVisibility(mapId);
+	}
+
+	private updateTokenLayers(mapId: string, markers: readonly TokenLayerMarker[]): void {
+		const hidden = new Set<string>();
+		for (const marker of markers) {
+			if (marker.layer === "DM") hidden.add(marker.id);
+			for (const member of marker.tokenGroup?.members ?? []) {
+				if ((marker.layer || member.layer) === "DM") hidden.add(member.id);
+			}
+		}
+		const previous = this.tokenLayerSnapshots.get(mapId);
+		if (previous instanceof Set && previous.size === hidden.size && [...hidden].every(id => previous.has(id))) return;
+		this.tokenLayerSnapshots.set(mapId, hidden);
+		this.emitTokenVisibility(mapId);
+	}
+
+	private emitTokenVisibility(mapId: string): void {
+		for (const listener of this.tokenLayerListeners) {
+			try { listener(mapId); }
+			catch (error) { console.error("[MapController] Token visibility listener failed", error); }
+		}
+	}
+
+	publishDimLightZones(mapId: string, zones: readonly DimLightZone[]) {
+		for (const handle of this.placementMaps) {
+			if (handle.mapId !== mapId || !handle.el.isConnected) continue;
+			handle.config.dimLightZones = structuredClone(zones);
+			try { handle.dimLightZonesChanged?.(); }
+			catch (error) { console.error("Could not redraw map dim-light zones", error); }
+		}
+		for (const view of this.plugin._playerMapViews ?? []) {
+			if (view.getMapId() !== mapId) continue;
+			try { view.updateDimLightZones(zones); }
+			catch (error) { console.error("Could not redraw projected dim-light zones", error); }
+		}
+	}
+
+	publishTokenLight(mapId: string, instanceId: string, light: TokenLight | undefined, previous: TokenLight | undefined) {
+		for (const handle of this.placementMaps) {
+			if (handle.mapId !== mapId || !handle.el.isConnected) continue;
+			const committed = withoutTokenDragPreview(handle.config);
+			const before = JSON.stringify(previous);
+			for (const markers of new Set([handle.config.markers, committed.markers])) {
+				const token: TokenLightTarget | undefined = markers.find((entry: TokenLightTarget) => entry.id === instanceId);
+				if (token && JSON.stringify(storedTokenLight(token)) === before) writeTokenLight(token, light);
+			}
+			try { handle.tokenLightChanged?.(instanceId, light); }
+			catch (error) { console.error("Could not redraw token light", error); }
+		}
+		for (const view of this.plugin._playerMapViews ?? []) {
+			if (view.getMapId() !== mapId) continue;
+			try { view.updateTokenLight(instanceId, light); }
+			catch (error) { console.error("Could not redraw projected token light", error); }
+		}
 	}
 
 	/** Arm a connected renderer of this exact map only if it has the latest edits. */

@@ -1220,6 +1220,101 @@
       "oneOf": [{"required":["scenePath"]},{"required":["sceneId"]},{"required":["sceneName"]}]
     }
   },
+  "list_dim_light_zones": {
+    "description": "List all dim-light zones saved on a map.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mapPath": {"type":"string","minLength":1,"description":"Full vault-relative path of a map or scene Markdown note in the requested campaign."},
+        "mapId": {"type":"string","minLength":1,"description":"Required when the note links several maps."}
+      },
+      "required": ["mapPath"],
+      "additionalProperties": false
+    }
+  },
+  "create_dim_light_zone": {
+    "description": "Create a polygon of dim ambient light on a saved map and return its stable zoneId.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mapPath": {"type":"string","minLength":1,"description":"Full vault-relative path of a map or scene Markdown note in the requested campaign."},
+        "mapId": {"type":"string","minLength":1,"description":"Required when the note links several maps."},
+        "name": {"type":"string","minLength":1,"maxLength":120},
+        "active": {"type":"boolean","default":true},
+        "points": {
+          "type":"array","minItems":3,"maxItems":128,
+          "description":"Ordered vertices inside the map, in pixels from the top-left. The polygon closes automatically and cannot cross itself.",
+          "items":{"type":"object","properties":{"x":{"type":"number","minimum":0},"y":{"type":"number","minimum":0}},"required":["x","y"],"additionalProperties":false}
+        }
+      },
+      "required": ["mapPath","name","points"],
+      "additionalProperties": false
+    }
+  },
+  "edit_dim_light_zone": {
+    "description": "Rename a zone, turn it on or off, or replace its vertices. Returns the resulting zones.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mapPath": {"type":"string","minLength":1,"description":"Full vault-relative path of a map or scene Markdown note in the requested campaign."},
+        "mapId": {"type":"string","minLength":1,"description":"Required when the note links several maps."},
+        "zoneId": {"type":"string","minLength":1},
+        "name": {"type":"string","minLength":1,"maxLength":120},
+        "active": {"type":"boolean"},
+        "points": {
+          "type":"array","minItems":3,"maxItems":128,
+          "description":"Replacement ordered vertices inside the map, in pixels from the top-left.",
+          "items":{"type":"object","properties":{"x":{"type":"number","minimum":0},"y":{"type":"number","minimum":0}},"required":["x","y"],"additionalProperties":false}
+        }
+      },
+      "required": ["mapPath","zoneId"],
+      "additionalProperties": false,
+      "anyOf": [{"required":["name"]},{"required":["active"]},{"required":["points"]}]
+    }
+  },
+  "remove_dim_light_zone": {
+    "description": "Remove a dim-light zone by its stable ID and return the remaining zones.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mapPath": {"type":"string","minLength":1,"description":"Full vault-relative path of a map or scene Markdown note in the requested campaign."},
+        "mapId": {"type":"string","minLength":1,"description":"Required when the note links several maps."},
+        "zoneId": {"type":"string","minLength":1}
+      },
+      "required": ["mapPath","zoneId"],
+      "additionalProperties": false
+    }
+  },
+  "list_token_lights": {
+    "description": "Read configured lights and stable instance IDs for placed tokens on a saved map.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mapPath": {"type":"string","minLength":1,"description":"Full vault-relative path of a map or scene Markdown note in the requested campaign."},
+        "mapId": {"type":"string","minLength":1,"description":"Required when the note links several maps."},
+        "instanceId": {"type":"string","minLength":1,"description":"Optional filter for one placed token instance."}
+      },
+      "required": ["mapPath"],
+      "additionalProperties": false
+    }
+  },
+  "set_token_light": {
+    "description": "Set the light radii or on/off state for one placed token. Returns the resulting light settings.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mapPath": {"type":"string","minLength":1,"description":"Full vault-relative path of a map or scene Markdown note in the requested campaign."},
+        "mapId": {"type":"string","minLength":1,"description":"Required when the note links several maps."},
+        "instanceId": {"type":"string","minLength":1,"description":"Placed token instance ID from list_token_lights."},
+        "bright": {"type":"number","minimum":0,"maximum":10000,"description":"Bright light radius in feet."},
+        "dim": {"type":"number","minimum":0,"maximum":10000,"description":"Additional dim light range beyond the bright radius in feet."},
+        "active": {"type":"boolean","description":"Set false to turn off the light while retaining both radii."}
+      },
+      "required": ["mapPath","instanceId"],
+      "additionalProperties": false,
+      "anyOf": [{"required":["bright"]},{"required":["dim"]},{"required":["active"]}]
+    }
+  },
   "reorder_quick_add_tokens": {
     "description": "Set the order of a widget's reserve. Supply every current marker ID exactly once.",
     "inputSchema": {

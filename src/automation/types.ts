@@ -1,5 +1,7 @@
 import type { App } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
+import type { DimLightZoneChange, DimLightZone } from "../map/dimLightZones";
+import type { TokenLightSettings, TokenLightTarget } from "../map/tokenLight";
 
 export interface AuthoringEffect {
   key: string;
@@ -23,6 +25,8 @@ export interface AuthoringContext {
   stageFolder(path: string, exclusive?: boolean): Promise<void>;
   stageUpdate(path: string, transform: (content: string) => string): Promise<void>;
   stageEffect(effect: AuthoringEffect): void;
+  dimLightZones(mapId: string, change?: DimLightZoneChange): Promise<DimLightZone[]>;
+  tokenLights(mapId: string, instanceId?: string, changes?: Partial<TokenLightSettings>): Promise<TokenLightTarget[]>;
   warn(message: string): void;
 }
 
@@ -36,7 +40,9 @@ export interface AuthoringResult {
 export type AuthoringOperationType = "create_monster" | "create_npc" | "create_adventure"
   | "create_scene" | "create_encounter" | "create_map" | "create_session" | "create_campaign"
   | "list_quick_add_token_widgets" | "create_quick_add_token_widget"
-  | "add_quick_add_tokens" | "remove_quick_add_tokens" | "reorder_quick_add_tokens";
+  | "add_quick_add_tokens" | "remove_quick_add_tokens" | "reorder_quick_add_tokens"
+  | "list_dim_light_zones" | "create_dim_light_zone" | "edit_dim_light_zone" | "remove_dim_light_zone"
+  | "list_token_lights" | "set_token_light";
 
 export interface AuthoringOperation {
   id: string;

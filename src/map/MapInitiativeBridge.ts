@@ -81,7 +81,6 @@ export class MapInitiativeBridge {
       state = this.current(handle, marker, identity);
       if (!state || state.mapId !== initialMapId || handle.config.linkedEncounter !== initialLink) return "stale";
       if (this.linkedCombatant(state, handle, marker)) return "ignored";
-      candidate.hidden = marker.layer === "DM";
       candidate.initiative = state.started && (!candidate.player || this.plugin.partyManager.rollPlayerInitiatives === 1)
         ? Math.floor(Math.random() * 20) + 1 + candidate.modifier : 0;
 

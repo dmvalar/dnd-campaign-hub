@@ -4,9 +4,13 @@ import { parseYamlFrontmatter } from "../utils/YamlFrontmatter";
 import { updateAuthoringFrontmatter } from "./frontmatter";
 import type { AuthoringContext, AuthoringEffect } from "./types";
 import { vaultPath, within } from "./validation";
+import { changeDimLightZones, type DimLightBounds, type DimLightZone, type DimLightZoneChange } from "../map/dimLightZones";
+import { loadMapAnnotations, replaceMapDimLightZones, replaceMapTokenLight } from "../map/MapPersistence";
+import { changeTokenLight, findTokenInstance, storedTokenLight, writeTokenLight, type TokenLight, type TokenLightSettings, type TokenLightTarget } from "../map/tokenLight";
 
 interface PlannedNote { path: string; before: string | null; after: string }
 interface CreatedFolder { path: string; entry: TFolder; ctime?: number }
+interface PlannedDimLightZones { before: DimLightZone[]; after: DimLightZone[]; bounds: DimLightBounds }
 
 /** One serialized batch, with an overlay for references to preceding operations. */
 export class AuthoringTransaction {
@@ -14,6 +18,8 @@ export class AuthoringTransaction {
   private effects: AuthoringEffect[] = [];
   private effectKeys = new Set<string>();
   private folders = new Map<string, boolean>();
+  private dimLightPlans = new Map<string, PlannedDimLightZones>();
+  private tokenLightPlans = new Map<string, { before: TokenLight | undefined; after: TokenLight }>();
   readonly warnings: string[] = [];
 
   constructor(private plugin: DndCampaignHubPlugin, private campaignPath: string, private requestId: string, private canCommit = () => true) {}
@@ -52,18 +58,85 @@ export class AuthoringTransaction {
         this.validateNote(after, path);
         this.notes.set(path, { path, before: previous ? previous.before : before, after });
       },
-      stageEffect: effect => {
-        if (!effect.key || this.effectKeys.has(effect.key)) throw new Error(`Duplicate authoring effect: ${effect.key}`);
-        this.effectKeys.add(effect.key);
-        this.effects.push(effect);
-      },
+      stageEffect: effect => this.stageEffect(effect),
+      dimLightZones: (mapId, change) => this.planDimLightZones(mapId, change),
+      tokenLights: (mapId, instanceId, changes) => this.planTokenLights(mapId, instanceId, changes),
       warn: message => this.warnings.push(`${operationId}: ${message}`),
     };
+  }
+
+  private stageEffect(effect: AuthoringEffect) {
+    if (!effect.key || this.effectKeys.has(effect.key)) throw new Error(`Duplicate authoring effect: ${effect.key}`);
+    this.effectKeys.add(effect.key);
+    this.effects.push(effect);
+  }
+
+  private async planDimLightZones(mapId: string, change?: DimLightZoneChange): Promise<DimLightZone[]> {
+    let plan = this.dimLightPlans.get(mapId);
+    if (!plan) {
+      const map = await loadMapAnnotations(this.plugin, mapId);
+      if (!map.imageFile) throw new Error("The linked map has no saved annotation record. Save the map first.");
+      const before: DimLightZone[] = map.dimLightZones ?? [];
+      plan = { before, after: before, bounds: map.dimensions ?? {} };
+      if (change) {
+        const update = plan;
+        let attempted = false;
+        this.stageEffect({
+          key: `map-dim-light-zones:${mapId}`,
+          commit: () => replaceMapDimLightZones(this.plugin, mapId, update.before, update.after, () => { attempted = true; }),
+          rollback: async () => {
+            if (!attempted) return;
+            const current = await loadMapAnnotations(this.plugin, mapId);
+            if (JSON.stringify(current.dimLightZones) === JSON.stringify(update.before)) return;
+            await replaceMapDimLightZones(this.plugin, mapId, update.after, update.before);
+          },
+        });
+        this.dimLightPlans.set(mapId, plan);
+      }
+    }
+    if (change) plan.after = changeDimLightZones(plan.after, change, plan.bounds);
+    return structuredClone(plan.after);
   }
 
   getFiles() {
     return [...this.notes.values()].filter(note => note.before !== note.after)
       .map(note => ({ path: note.path, action: note.before === null ? "create" as const : "update" as const }));
+  }
+
+  private async planTokenLights(mapId: string, instanceId?: string, changes?: Partial<TokenLightSettings>): Promise<TokenLightTarget[]> {
+    const map = await loadMapAnnotations(this.plugin, mapId);
+    if (!map.imageFile) throw new Error("The linked map has no saved annotation record. Save the map first.");
+    const markers: TokenLightTarget[] = map.markers ?? [];
+    const selected = instanceId ? [findTokenInstance(markers, instanceId)] : markers;
+    return selected.map(marker => {
+      const key = `map-token-light:${mapId}:${marker.id}`;
+      let plan = this.tokenLightPlans.get(key);
+      if (changes) {
+        const previous = storedTokenLight(marker);
+        const after = changeTokenLight(plan?.after ?? previous, changes);
+        if (plan) plan.after = after;
+        else {
+          const update = { before: previous, after };
+          let attempted = false;
+          this.stageEffect({
+            key,
+            commit: () => replaceMapTokenLight(this.plugin, mapId, marker.id, update.before, update.after, () => { attempted = true; }),
+            rollback: async () => {
+              if (!attempted) return;
+              const current = await loadMapAnnotations(this.plugin, mapId);
+              const token = findTokenInstance(current.markers ?? [], marker.id);
+              if (JSON.stringify(storedTokenLight(token)) === JSON.stringify(update.before)) return;
+              await replaceMapTokenLight(this.plugin, mapId, marker.id, update.after, update.before);
+            },
+          });
+          this.tokenLightPlans.set(key, update);
+          plan = update;
+        }
+      }
+      const token = { ...marker };
+      if (plan) writeTokenLight(token, plan.after);
+      return token;
+    });
   }
 
   private validateNote(content: string, path: string) {

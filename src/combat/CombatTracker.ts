@@ -4,6 +4,7 @@ import type DndCampaignHubPlugin from "../main";
 import type { Combatant, CombatState, CombatListener, StatusEffect, DeathSaveState, SyncPreviewEntry, CombatRunActorRef, CombatRunEventType, CombatRunEvent, CombatUndoKind, CombatUndoSummary } from "./types";
 import type { EncounterCreature } from "../encounter/EncounterBuilder";
 import { allocateCombatantIdentity, COMBATANT_COLORS, getCombatantBorderColor } from "./combatantColors";
+import type { MapTokenVisibility } from "../map/MapController";
 
 /**
  * Core combat engine. Manages combatants, initiative order, rounds,
@@ -25,6 +26,23 @@ export class CombatTracker {
   onChange(fn: CombatListener): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  /** Layer changes refresh presentation without creating combat actions. */
+  onMapVisibilityChange(listener: () => void): () => void {
+    return this.plugin.mapController?.onTokenVisibilityChange(mapId => {
+      if (this.state?.combatants.some(combatant => combatant.mapId === mapId && combatant.mapInstanceId)) listener();
+    }) ?? (() => {});
+  }
+
+  getCombatantMapVisibility(combatant: Combatant): MapTokenVisibility {
+    if (!combatant.mapId || !combatant.mapInstanceId) return "visible";
+    return this.plugin.mapController?.getTokenVisibility(combatant.mapId, combatant.mapInstanceId) ?? "unavailable";
+  }
+
+  isVisibleToPlayers(combatant: Combatant): boolean {
+    return !combatant.hidden && (combatant.enabled ?? true) && !this.isDefeatedHostile(combatant)
+      && this.getCombatantMapVisibility(combatant) === "visible";
   }
 
   private emit() {

@@ -104,9 +104,26 @@ describe("map token initiative confirmation", () => {
     f.marker.layer = "DM";
     expect(await f.bridge.tokenPlaced(f.marker.id)).toBe("added");
     expect(f.plugin.combatTracker.getState()!.combatants[0]).toMatchObject({
-      currentHP: 0, maxHP: 31, tempHP: 4, ac: 17, modifier: 5, friendly: true, hidden: true,
+      currentHP: 0, maxHP: 31, tempHP: 4, ac: 17, modifier: 5, friendly: true,
       notePath: "ttrpgs/Keep/NPCs/Goblin.md",
     });
+  });
+
+  it("automatically reveals a token added from the DM layer when the token moves to the Player layer", async () => {
+    const f = await fixture();
+    const controller = f.plugin.mapController = new MapController(f.plugin);
+    f.marker.layer = "DM";
+    controller.register(f.handle);
+    expect(await f.bridge.tokenPlaced(f.marker.id)).toBe("added");
+    const tracker = f.plugin.combatTracker;
+    const [entry] = tracker.getState()!.combatants;
+    expect(entry!.hidden).toBe(false);
+    expect(tracker.getCombatantMapVisibility(entry!)).toBe("dm");
+    expect(tracker.isVisibleToPlayers(entry!)).toBe(false);
+
+    f.marker.layer = "Player";
+    controller.recordMapSave(f.handle.mapId, f.handle.config);
+    expect(tracker.isVisibleToPlayers(entry!)).toBe(true);
   });
 
   it("loads a generated token's source note without a frontmatter token id", async () => {

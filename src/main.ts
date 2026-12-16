@@ -3507,13 +3507,14 @@ export default class DndCampaignHubPlugin extends Plugin {
 			for (const proj of projections) {
 				const view = proj.leaf.view as PlayerMapView;
 				const mapCfg = view.getMapConfig?.();
-				if (!mapCfg?.markers) continue;
+				if (!mapCfg?.markers || !view.isCameraFollowing?.() || proj.mapId !== view.getMapId()) continue;
 				const mapId = view.getMapId();
 				if (state.mapId && state.mapId !== mapId) continue;
 				if (mapCfg.linkedEncounter && mapCfg.linkedEncounter !== state.encounterPath) continue;
 
 				// Filter to vision-eligible markers (same criteria as the View-as list)
 				const visionMarkers = (mapCfg.markers as any[]).filter((m: any) => {
+					if ((m.layer || 'Player') === 'DM') return false;
 					if (m.tokenGroup?.members?.length) return !!m.visibleToPlayers;
 					const def = m.markerId ? this.markerLibrary.getMarker(m.markerId) : null;
 					if (!def) return false;
@@ -3533,8 +3534,7 @@ export default class DndCampaignHubPlugin extends Plugin {
 					id => this.markerLibrary.getMarker(id), state.encounterPath, noteTokenId);
 
 				if (marker?.position) {
-					view.smoothPanToImageCoords(marker.position.x, marker.position.y);
-					break;
+					view.followProjectionCamera(marker.position.x, marker.position.y);
 				}
 			}
 		});

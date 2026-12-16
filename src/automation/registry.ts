@@ -7,6 +7,8 @@ import { planMap } from "./mapAuthoring";
 import { planSession } from "./sessionAuthoring";
 import { planCampaign } from "./campaignAuthoring";
 import { quickAddTokenPlanner } from "./quickAddTokenAuthoring";
+import { dimLightZonePlanner } from "./dimLightZoneAuthoring";
+import { listTokenLights, setTokenLight } from "./tokenLightAuthoring";
 import type { AuthoringOperationType, AuthoringPlanner } from "./types";
 
 export const AUTHORING_PLANNERS: Record<AuthoringOperationType, AuthoringPlanner> = {
@@ -18,4 +20,10 @@ export const AUTHORING_PLANNERS: Record<AuthoringOperationType, AuthoringPlanner
   add_quick_add_tokens: quickAddTokenPlanner("add"),
   remove_quick_add_tokens: quickAddTokenPlanner("remove"),
   reorder_quick_add_tokens: quickAddTokenPlanner("reorder"),
+  list_dim_light_zones: dimLightZonePlanner("list"),
+  create_dim_light_zone: dimLightZonePlanner("create"),
+  edit_dim_light_zone: dimLightZonePlanner("edit"),
+  remove_dim_light_zone: dimLightZonePlanner("remove"),
+  list_token_lights: listTokenLights,
+  set_token_light: setTokenLight,
 };

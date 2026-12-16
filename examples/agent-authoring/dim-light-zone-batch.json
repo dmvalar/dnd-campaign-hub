@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "requestId": "dim-light-zone-preview-001",
+  "campaignPath": "ttrpgs/My Campaign",
+  "dryRun": true,
+  "operations": [
+    {
+      "id": "algae",
+      "type": "create_dim_light_zone",
+      "input": {
+        "mapPath": "ttrpgs/My Campaign/Maps/Emerald Grotto.md",
+        "name": "Glowing algae",
+        "points": [
+          {"x": 120, "y": 120},
+          {"x": 340, "y": 120},
+          {"x": 290, "y": 210},
+          {"x": 310, "y": 300},
+          {"x": 130, "y": 280}
+        ]
+      }
+    },
+    {
+      "id": "switch-off",
+      "type": "edit_dim_light_zone",
+      "input": {
+        "mapPath": "ttrpgs/My Campaign/Maps/Emerald Grotto.md",
+        "zoneId": {"$ref": "algae.zoneId"},
+        "active": false
+      }
+    }
+  ]
+}

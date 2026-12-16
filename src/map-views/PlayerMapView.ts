@@ -1,3 +1,8 @@
+import { drawTokenDragRoute } from "./drawTokenDragRoute";
+import { mixProjectedTokenLight, projectedTokenLight, tokenLightRange, writeTokenLight, type TokenLight, type TokenLightTarget } from "../map/tokenLight";
+import type { TokenDragRuler } from "../map/tokenDragRoute";
+import { DIM_LIGHT_OPACITY, mixDimLightZoneDigest, type DimLightZone } from "../map/dimLightZones";
+import { drawDimLightObscurers, drawDimLightZoneMask } from "./drawDimLightZones";
 import { App, ItemView, Notice, WorkspaceLeaf } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { PLAYER_MAP_VIEW_TYPE } from "../constants";
@@ -16,7 +21,9 @@ import type { EnvAssetInstance } from '../envasset/EnvAssetTypes';
 import { HexcrawlTracker } from '../hexcrawl';
 import { getTunnelWidth, getTunnelPortalRadius, drawTunnelPortal } from './tunnelUtils';
 import { WallSpatialIndex } from '../utils/WallSpatialIndex';
-import type { CombatState, Combatant } from "../combat/types";
+import type { Combatant } from "../combat/types";
+import type { ProjectionMode } from "../projection/ProjectionManager";
+import { fitProjectionMap, projectionCameraFrame, type ProjectionCameraFrame } from "./projectionCameraGeometry";
 
 export interface PlayerMapCameraState {
   tabletopMode: boolean;
@@ -28,6 +35,10 @@ export interface PlayerMapCameraState {
   targetY: number | null;
   targetViewportX: number | null;
   targetViewportY: number | null;
+  follow?: boolean;
+  projectionMode?: ProjectionMode;
+  freeScale?: number;
+  calibratedScale?: number | null;
 }
 
 type SightBlockingWalls = ReturnType<typeof buildSightBlockingWalls>;
@@ -116,8 +127,14 @@ export class PlayerMapView extends ItemView {
   private tabletopTargetViewportX: number | null = null;
   private tabletopTargetViewportY: number | null = null;
   private cameraCommandVersion: number = 0;
+  private cameraFollow = false;
+  private projectionMode: ProjectionMode = 'free';
+  private freeCameraScale = 1;
+  private calibratedCameraScale: number | null = null;
+  private cameraListeners = new Set<() => void>();
   private mapContainer: HTMLDivElement | null = null;
   private initiativeOverlayEl: HTMLDivElement | null = null;
+  private initiativeSubscriptions: (() => void)[] = [];
   private prevInitiativeState: Map<string, { hp: number; maxHP: number; tempHP: number; ac: number; statuses: string }> = new Map();
   private prevInitiativeActiveId: string | null = null;
   private initiativeFocusReturnTimer: ReturnType<typeof setTimeout> | null = null;
@@ -198,23 +215,10 @@ export class PlayerMapView extends ItemView {
 
   async setState(state: any, result: any) {
     const camera = state?.camera as Partial<PlayerMapCameraState> | undefined;
-    if (camera && typeof camera === 'object') {
-      const finite = (value: unknown, fallback: number) =>
-        typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-      const nullable = (value: unknown) =>
-        typeof value === 'number' && Number.isFinite(value) ? value : null;
-      this.tabletopMode = typeof camera.tabletopMode === 'boolean' ? camera.tabletopMode : true;
-      this.tabletopPanX = finite(camera.panX, 0);
-      this.tabletopPanY = finite(camera.panY, 0);
-      this.tabletopScale = finite(camera.scale, 1) > 0 ? finite(camera.scale, 1) : 1;
-      this.tabletopRotation = finite(camera.rotation, 0);
-      this.tabletopTargetX = nullable(camera.targetX);
-      this.tabletopTargetY = nullable(camera.targetY);
-      this.tabletopTargetViewportX = nullable(camera.targetViewportX);
-      this.tabletopTargetViewportY = nullable(camera.targetViewportY);
-      this.syncCanvasToImage?.();
-      this.applyTabletopTransform();
+    if (state.projectionMode === 'battle' || state.projectionMode === 'free') {
+      this.projectionMode = state.projectionMode;
     }
+    if (camera && typeof camera === 'object') this.restoreCamera(camera);
     if (state.mapConfig) {
       this.mapConfig = state.mapConfig;
     }
@@ -223,16 +227,38 @@ export class PlayerMapView extends ItemView {
     }
     if (state.mapId) {
       this.mapId = state.mapId;
-    } else {
     }
     await super.setState(state, result);
-    // Render only if onOpen has already fired (container exists) and we
-    // haven't rendered yet.  If onOpen hasn't run, it will trigger the
-    // render itself, avoiding a double image load.
+    // Render only if onOpen has already fired (container exists).
     if (this.mapConfig && !this._pvRendered && this.containerEl.children[1]) {
       this._pvRendered = true;
       this.renderPlayerView();
     }
+  }
+
+  restoreCamera(camera: Partial<PlayerMapCameraState>, mode?: ProjectionMode, calibratedScale?: number | null) {
+    const finite = (value: unknown, fallback: number) =>
+      typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+    const nullable = (value: unknown) =>
+      typeof value === 'number' && Number.isFinite(value) ? value : null;
+    this.tabletopMode = typeof camera.tabletopMode === 'boolean' ? camera.tabletopMode : true;
+    this.tabletopPanX = finite(camera.panX, 0);
+    this.tabletopPanY = finite(camera.panY, 0);
+    this.tabletopScale = finite(camera.scale, 1) > 0 ? finite(camera.scale, 1) : 1;
+    this.tabletopRotation = finite(camera.rotation, 0);
+    this.tabletopTargetX = nullable(camera.targetX);
+    this.tabletopTargetY = nullable(camera.targetY);
+    this.tabletopTargetViewportX = nullable(camera.targetViewportX);
+    this.tabletopTargetViewportY = nullable(camera.targetViewportY);
+    this.cameraFollow = camera.follow === true;
+    this.projectionMode = mode ?? camera.projectionMode ?? this.projectionMode;
+    this.freeCameraScale = Math.max(0.001, finite(camera.freeScale, this.tabletopScale));
+    this.calibratedCameraScale = this.projectionMode === 'battle'
+      ? calibratedScale === undefined ? nullable(camera.calibratedScale) : calibratedScale : null;
+    if (mode) this.tabletopScale = mode === 'free' ? this.freeCameraScale : this.calibratedCameraScale ?? this.tabletopScale;
+    this.cameraCommandVersion++;
+    this.syncCanvasToImage?.();
+    this.applyTabletopTransform();
   }
 
   getState() {
@@ -240,14 +266,104 @@ export class PlayerMapView extends ItemView {
       mapConfig: this.mapConfig,
       imageResourcePath: this.imageResourcePath,
       mapId: this.mapId,
-      camera: {
-        tabletopMode: this.tabletopMode,
-        panX: this.tabletopPanX, panY: this.tabletopPanY,
-        scale: this.tabletopScale, rotation: this.tabletopRotation,
-        targetX: this.tabletopTargetX, targetY: this.tabletopTargetY,
-        targetViewportX: this.tabletopTargetViewportX, targetViewportY: this.tabletopTargetViewportY,
-      } satisfies PlayerMapCameraState
+      camera: this.getCameraState(),
     };
+  }
+
+  getCameraState(): PlayerMapCameraState {
+    return {
+      tabletopMode: this.tabletopMode,
+      panX: this.tabletopPanX, panY: this.tabletopPanY,
+      scale: this.tabletopScale, rotation: this.tabletopRotation,
+      targetX: this.tabletopTargetX, targetY: this.tabletopTargetY,
+      targetViewportX: this.tabletopTargetViewportX, targetViewportY: this.tabletopTargetViewportY,
+      follow: this.cameraFollow, projectionMode: this.projectionMode,
+      freeScale: this.projectionMode === 'free' ? this.tabletopScale : this.freeCameraScale,
+      calibratedScale: this.calibratedCameraScale,
+    };
+  }
+
+  setProjectionCameraMode(mode: ProjectionMode, calibration: number | null) {
+    const camera = this.getCameraBookmark();
+    this.stopCameraAnimation();
+    this.restoreCamera(camera, mode, calibration);
+  }
+
+  getCameraBookmark(): PlayerMapCameraState {
+    const state = this.getCameraState();
+    const frame = this.getProjectionCameraFrame();
+    return frame ? { ...state, targetX: frame.center.x, targetY: frame.center.y, targetViewportX: null, targetViewportY: null } : state;
+  }
+  getProjectionCameraMode(): ProjectionMode { return this.projectionMode; }
+  isProjectionCameraCalibrated(): boolean { return this.calibratedCameraScale !== null; }
+  isCameraFollowing(): boolean { return this.cameraFollow; }
+  isCameraAnimating(): boolean { return this._smoothPanTimer !== null; }
+
+  setCameraFollowing(follow: boolean) {
+    const inFlight = !follow && this.isCameraAnimating() ? this.getProjectionCameraFrame() : null;
+    this.cameraFollow = follow;
+    if (!follow) this.stopCameraAnimation();
+    this.cameraCommandVersion++;
+    if (inFlight) this.setTabletopPanFromImageCoords(inFlight.center.x, inFlight.center.y);
+    else this.notifyCameraChange();
+  }
+
+  onCameraChange(listener: () => void): () => void {
+    this.cameraListeners.add(listener);
+    return () => this.cameraListeners.delete(listener);
+  }
+
+  private notifyCameraChange() {
+    for (const listener of this.cameraListeners) listener();
+  }
+
+  getProjectionCameraFrame(): ProjectionCameraFrame | null {
+    const container = this.mapContainer;
+    if (!container || !this.mapReady || !this.tabletopMode) return null;
+    const { width, height } = container.getBoundingClientRect();
+    if (width <= 0 || height <= 0) return null;
+    const transform = {
+      panX: this.tabletopPanX, panY: this.tabletopPanY, scale: this.tabletopScale, rotation: this.tabletopRotation,
+    };
+    if (this.isCameraAnimating()) {
+      const sled = container.querySelector('.dnd-player-map-sled');
+      const css = sled && container.ownerDocument.defaultView?.getComputedStyle(sled).transform;
+      const matrix = css?.startsWith('matrix(') ? css.slice(7, -1).split(',').map(Number) : [];
+      if (matrix.length === 6 && matrix.every(Number.isFinite)) {
+        const [a, b, , , x, y] = matrix;
+        Object.assign(transform, { panX: x, panY: y, scale: Math.hypot(a!, b!), rotation: Math.atan2(b!, a!) * 180 / Math.PI });
+      }
+    }
+    return projectionCameraFrame({ width, height }, transform);
+  }
+
+  moveProjectionCamera(x: number, y: number) {
+    this.setCameraFollowing(false);
+    this.setTabletopPanFromImageCoords(x, y);
+  }
+
+  zoomProjectionCamera(factor: number) {
+    const frame = this.getProjectionCameraFrame();
+    if (!frame || this.projectionMode !== 'free') return;
+    this.setCameraFollowing(false);
+    this.tabletopScale = Math.max(0.001, Math.min(100, this.tabletopScale * factor));
+    this.setTabletopPanFromImageCoords(frame.center.x, frame.center.y);
+  }
+
+  fitProjectionCamera() {
+    const image = this.mapImage;
+    if (this.projectionMode !== 'free' || !image?.naturalWidth || !image.naturalHeight) return;
+    this.setCameraFollowing(false);
+    this.tabletopScale = fitProjectionMap(this.getViewportSize(), { width: image.naturalWidth, height: image.naturalHeight }, this.tabletopRotation);
+    this.setTabletopPanFromImageCoords(image.naturalWidth / 2, image.naturalHeight / 2);
+  }
+
+  rotateProjectionCamera(degrees: number) {
+    const frame = this.getProjectionCameraFrame();
+    if (!frame) return;
+    this.setCameraFollowing(false);
+    this.tabletopRotation = (this.tabletopRotation + degrees + 360) % 360;
+    this.setTabletopPanFromImageCoords(frame.center.x, frame.center.y);
   }
 
   /**
@@ -341,6 +457,22 @@ export class PlayerMapView extends ItemView {
     this.syncCanvasToImage?.();
   }
 
+  updateDimLightZones(zones: readonly DimLightZone[]) {
+    if (this.mapConfig) this.updateMapData({ ...this.mapConfig, dimLightZones: structuredClone(zones) });
+  }
+
+  updateTokenLight(instanceId: string, light: TokenLight | undefined) {
+    const config = this.mapConfig;
+    if (!config?.markers?.some((marker: TokenLightTarget) => marker.id === instanceId)) return;
+    const markers = config.markers.map((marker: TokenLightTarget) => {
+      if (marker.id !== instanceId) return marker;
+      const updated = { ...marker };
+      writeTokenLight(updated, light);
+      return updated;
+    });
+    this.updateMapData({ ...config, markers });
+  }
+
   /**
    * Swap the displayed map without destroying the window.
    * Used by the projection system for seamless map transitions: the player
@@ -426,6 +558,8 @@ export class PlayerMapView extends ItemView {
    * Internal: perform the actual map swap (called after fade-out).
    */
   private _doSwap(newMapId: string, newMapConfig: any, newImageResourcePath: string) {
+    const sameMapCamera = newMapId === this.mapId ? this.getCameraBookmark() : undefined;
+    this.cameraCommandVersion++;
     // Cancel flicker loop before tearing down DOM
     if (this._pvFlickerFrameId !== null) {
       (this._pvFlickerWin || window).cancelAnimationFrame(this._pvFlickerFrameId);
@@ -445,6 +579,10 @@ export class PlayerMapView extends ItemView {
       (this as any)._fullscreenChangeHandler = null;
     }
 
+    this.stopCameraAnimation();
+    this.cameraFollow = false;
+    this.freeCameraScale = 1;
+    this.calibratedCameraScale = null;
     // Update identity
     this.mapId = newMapId;
     this.mapConfig = newMapConfig;
@@ -471,6 +609,7 @@ export class PlayerMapView extends ItemView {
     this.tabletopTargetY = null;
     this.tabletopTargetViewportX = null;
     this.tabletopTargetViewportY = null;
+    if (sameMapCamera) this.restoreCamera(sameMapCamera);
 
     // Re-render with the new map — renderPlayerView() calls container.empty()
     // which safely removes old DOM elements. _pvRendered is kept true so
@@ -508,13 +647,13 @@ export class PlayerMapView extends ItemView {
           n(member.position?.x || 0); n(member.position?.y || 0);
           n(member.tokenGroupOffset?.x || 0); n(member.tokenGroupOffset?.y || 0);
           n(member.darkvision || 0); n(member.truesight || 0);
-          n(member.light?.bright || 0); n(member.light?.dim || 0);
+          mixProjectedTokenLight(member, s);
           n(member.visibleToPlayers ? 1 : 0);
           if (member.markerId) s(member.markerId);
           if (member.layer) s(member.layer);
         }
       }
-      n(m.light?.bright || 0); n(m.light?.dim || 0);
+      mixProjectedTokenLight(m, s);
       n(m.visibleToPlayers ? 1 : 0);
       if (m.elevation) { n(m.elevation.height || 0); n(m.elevation.depth || 0); }
       if (m.tunnelState) { s(m.tunnelState.tunnelId || ''); n(m.tunnelState.pathIndex || 0); }
@@ -530,6 +669,7 @@ export class PlayerMapView extends ItemView {
     }
 
     // Light sources
+    mixDimLightZoneDigest(c.dimLightZones, s);
     const lights: any[] = c.lightSources || [];
     n(lights.length);
     for (let i = 0; i < lights.length; i++) {
@@ -580,8 +720,11 @@ export class PlayerMapView extends ItemView {
     // Rulers
     if (c.dragRuler) {
       n(1);
-      n(c.dragRuler.origin?.x || 0); n(c.dragRuler.origin?.y || 0);
-      n(c.dragRuler.current?.x || 0); n(c.dragRuler.current?.y || 0);
+      s(c.dragRuler.markerId || '');
+      n(c.dragRuler.visibleToPlayers ? 1 : 0);
+      n((c.dragRuler.totalDist ?? 0) * 1000);
+      n((c.dragRuler.climbDist ?? 0) * 1000);
+      for (const point of c.dragRuler.points ?? []) { n(point.x * 1000); n(point.y * 1000); }
     }
     if (c.measureRuler) {
       n(2);
@@ -606,12 +749,6 @@ export class PlayerMapView extends ItemView {
     if (dt) n(Object.keys(dt).length);
 
     return h;
-  }
-
-  private getVisibleInitiativeCombatants(state: CombatState): Combatant[] {
-    return state.combatants.filter((c) =>
-      c && !c.hidden && (c.enabled ?? true) && !this.plugin.combatTracker.isDefeatedHostile(c)
-    );
   }
 
   private hpColor(pct: number): string {
@@ -736,9 +873,9 @@ export class PlayerMapView extends ItemView {
     const container = this.containerEl.children[1] as HTMLElement | undefined;
     if (!container || !container.isConnected) return;
 
-    const state = this.mapConfig?.combatState as CombatState | null | undefined;
-    const showOverlay = this.mapConfig?.showInitiativeInPlayerView === true && !!state;
-    if (!showOverlay) {
+    const tracker = this.plugin.combatTracker;
+    const state = this.mapConfig?.showInitiativeInPlayerView === true ? tracker.getState() : null;
+    if (!state) {
       if (this.initiativeOverlayEl) {
         this.initiativeOverlayEl.remove();
         this.initiativeOverlayEl = null;
@@ -750,7 +887,7 @@ export class PlayerMapView extends ItemView {
       return;
     }
 
-    const visibleCombatants = this.getVisibleInitiativeCombatants(state);
+    const visibleCombatants = state.combatants.filter(c => c && tracker.isVisibleToPlayers(c));
     if (visibleCombatants.length === 0) {
       if (this.initiativeOverlayEl) {
         this.initiativeOverlayEl.remove();
@@ -758,6 +895,8 @@ export class PlayerMapView extends ItemView {
       }
       this.clearInitiativeFocusReturnTimer();
       this.cancelInitiativeScrollAnimation();
+      this.prevInitiativeState.clear();
+      this.prevInitiativeActiveId = null;
       return;
     }
 
@@ -784,7 +923,8 @@ export class PlayerMapView extends ItemView {
 
     const list = overlay.createDiv({ cls: 'dnd-player-initiative-list' });
     list.scrollTop = previousScrollTop;
-    const activeId = state.started ? state.combatants[state.turnIndex]?.id : null;
+    const turnId = state.started ? state.combatants[state.turnIndex]?.id : null;
+    const activeId = visibleCombatants.some(combatant => combatant.id === turnId) ? turnId : null;
     const activeChanged = activeId !== this.prevInitiativeActiveId;
     const previousState = new Map(this.prevInitiativeState);
     const changedCombatant = visibleCombatants.find((combatant) => {
@@ -996,109 +1136,24 @@ export class PlayerMapView extends ItemView {
   /** Timer id for removing the CSS transition after animation completes. */
   private _smoothPanTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /**
-   * Smoothly animate the viewport from its current position to center on
-   * the given image coordinate. Uses a CSS transition on the sled element
-   * so the browser handles the interpolation natively — no manual math.
-   */
-  smoothPanToImageCoords(centerX: number, centerY: number, durationMs: number = 600) {
-    this.clearMapFadeOverlays();
-
-    if (!this.mapContainer || !this.mapImage) {
-      this.setTabletopPanFromImageCoords(centerX, centerY);
-      return;
-    }
-    const sled = this.mapContainer.querySelector('.dnd-player-map-sled') as HTMLElement;
-    if (!sled) {
-      this.setTabletopPanFromImageCoords(centerX, centerY);
-      return;
-    }
-
-    // Clear any pending cleanup from a previous smooth pan
-    if (this._smoothPanTimer !== null) {
-      clearTimeout(this._smoothPanTimer);
-      this._smoothPanTimer = null;
-    }
-
-    // Enable CSS transition on the sled, then set the new target
-    sled.style.transition = `transform ${durationMs}ms cubic-bezier(0.33, 1, 0.68, 1)`;
-    this.setTabletopPanFromImageCoords(centerX, centerY);
-
-    // Remove the transition property after animation completes so it
-    // doesn't interfere with other transform updates (GM drag, sync, etc.)
-    this._smoothPanTimer = setTimeout(() => {
-      sled.style.transition = '';
-      this._smoothPanTimer = null;
-    }, durationMs + 50);
+  private stopCameraAnimation() {
+    if (this._smoothPanTimer === null) return;
+    clearTimeout(this._smoothPanTimer);
+    this._smoothPanTimer = null;
+    const sled = this.mapContainer?.querySelector<HTMLElement>('.dnd-player-map-sled');
+    if (sled) sled.style.transition = '';
   }
 
-  /**
-   * Smoothly animate the viewport to center on the given image coordinate
-   * AND change the zoom level simultaneously. Uses a CSS transition on
-   * the sled element so the browser interpolates both translate and scale
-   * in a single smooth animation.
-   */
-  smoothPanAndZoomTo(centerX: number, centerY: number, scale: number, durationMs: number = 600) {
-    this.clearMapFadeOverlays();
-
-    if (!this.mapContainer || !this.mapImage) {
-      this.tabletopScale = scale || 1;
-      this.setTabletopPanFromImageCoords(centerX, centerY);
-      return;
+  followProjectionCamera(x: number, y: number, viewportPoint?: { x: number; y: number }) {
+    if (!this.cameraFollow) return;
+    const sled = this.mapContainer?.querySelector<HTMLElement>('.dnd-player-map-sled');
+    this.stopCameraAnimation();
+    if (sled && this.mapReady) {
+      sled.style.transition = 'transform 600ms cubic-bezier(0.33, 1, 0.68, 1)';
+      this._smoothPanTimer = setTimeout(() => this.stopCameraAnimation(), 650);
     }
-    const sled = this.mapContainer.querySelector('.dnd-player-map-sled') as HTMLElement;
-    if (!sled) {
-      this.tabletopScale = scale || 1;
-      this.setTabletopPanFromImageCoords(centerX, centerY);
-      return;
-    }
-
-    // Clear any pending cleanup from a previous smooth pan/zoom
-    if (this._smoothPanTimer !== null) {
-      clearTimeout(this._smoothPanTimer);
-      this._smoothPanTimer = null;
-    }
-
-    // Enable CSS transition, then update both scale and pan target
-    sled.style.transition = `transform ${durationMs}ms cubic-bezier(0.33, 1, 0.68, 1)`;
-    this.tabletopScale = scale || 1;
-    this.setTabletopPanFromImageCoords(centerX, centerY);
-
-    // Remove the transition property after animation completes
-    this._smoothPanTimer = setTimeout(() => {
-      sled.style.transition = '';
-      this._smoothPanTimer = null;
-    }, durationMs + 50);
-  }
-
-  smoothPanAndZoomToViewportPoint(centerX: number, centerY: number, scale: number, viewportX: number, viewportY: number, durationMs: number = 600) {
-    this.clearMapFadeOverlays();
-
-    if (!this.mapContainer || !this.mapImage) {
-      this.tabletopScale = scale || 1;
-      this.setTabletopPanFromImageCoordsAtViewportPoint(centerX, centerY, viewportX, viewportY);
-      return;
-    }
-    const sled = this.mapContainer.querySelector('.dnd-player-map-sled') as HTMLElement;
-    if (!sled) {
-      this.tabletopScale = scale || 1;
-      this.setTabletopPanFromImageCoordsAtViewportPoint(centerX, centerY, viewportX, viewportY);
-      return;
-    }
-
-    if (this._smoothPanTimer !== null) {
-      clearTimeout(this._smoothPanTimer);
-      this._smoothPanTimer = null;
-    }
-
-    sled.style.transition = `transform ${durationMs}ms cubic-bezier(0.33, 1, 0.68, 1)`;
-    this.tabletopScale = scale || 1;
-    this.setTabletopPanFromImageCoordsAtViewportPoint(centerX, centerY, viewportX, viewportY);
-
-    this._smoothPanTimer = setTimeout(() => {
-      sled.style.transition = '';
-      this._smoothPanTimer = null;
-    }, durationMs + 50);
+    if (viewportPoint) this.setTabletopPanFromImageCoordsAtViewportPoint(x, y, viewportPoint.x, viewportPoint.y);
+    else this.setTabletopPanFromImageCoords(x, y);
   }
 
   /** Get the viewport dimensions for external callers (e.g. auto-pan). */
@@ -1139,7 +1194,7 @@ export class PlayerMapView extends ItemView {
    */
   setTabletopScale(scale: number) {
     this.cameraCommandVersion++;
-    this.tabletopScale = scale || 1;
+    this.tabletopScale = this.calibratedCameraScale ?? (scale || 1);
     this.applyTabletopTransform();
   }
 
@@ -1154,7 +1209,6 @@ export class PlayerMapView extends ItemView {
     // Tabletop mode is always enforced on the player view. Ignore requests
     // to disable; keep behavior idempotent for callers.
     this.tabletopMode = true;
-    this.syncGmViewRectVisibility();
     if (this.syncCanvasToImage) this.syncCanvasToImage();
     this.applyTabletopTransform();
   }
@@ -1221,7 +1275,7 @@ export class PlayerMapView extends ItemView {
     }
 
     // Clamp based on rotated bbox in SCREEN space
-    this.clampTabletopPan();
+    if (this.tabletopTargetX === null || this.tabletopTargetY === null) this.clampTabletopPan();
 
     sled.style.transformOrigin = '0 0';
     sled.style.left = '0px';
@@ -1229,6 +1283,7 @@ export class PlayerMapView extends ItemView {
 
     // Apply scale in the transform along with rotation and translation
     sled.style.transform = `translate(${this.tabletopPanX}px, ${this.tabletopPanY}px) rotate(${deg}deg) scale(${s})`;
+    this.notifyCameraChange();
   }
 
   private clampTabletopPan() {
@@ -1292,57 +1347,11 @@ export class PlayerMapView extends ItemView {
 
   }
 
-  /**
-   * Sync GM view rect visibility based on tabletop mode state.
-   * Shows rect when this player view is in tabletop mode, hides when exiting.
-   */
-  syncGmViewRectVisibility() {
-    try {
-      // Find GM map viewport(s) and trigger redraw
-      const leaves = this.plugin.app.workspace.getLeavesOfType('markdown');
-      leaves.forEach((leaf: any) => {
-        try {
-          const viewportEl = leaf.view?.containerEl?.querySelector('.dnd-map-viewport');
-          if (viewportEl) {
-            const gmRect = (this.plugin as any)._gmViewRect;
-            if (this.tabletopMode) {
-              // Entering tabletop mode - ensure rect exists and is visible
-              if (!gmRect || !gmRect.w || !gmRect.h) {
-                // Create initial rect if none exists
-                const rect = {
-                  x: 0,
-                  y: 0,
-                  w: 800,
-                  h: 600
-                };
-                try { (viewportEl as any)._gmViewRect = rect; } catch (e) { }
-                try { (this.plugin as any)._gmViewRect = rect; } catch (e) { }
-              }
-            } else {
-              // Exiting tabletop mode - check if any other player views are still in tabletop mode
-              let anyTabletopActive = false;
-              if ((this.plugin as any)._playerMapViews) {
-                (this.plugin as any)._playerMapViews.forEach((pv: any) => {
-                  if (pv !== this && pv.tabletopMode) {
-                    anyTabletopActive = true;
-                  }
-                });
-              }
-              // If no other views in tabletop mode, hide the rect
-              if (!anyTabletopActive && gmRect) {
-                try { delete (viewportEl as any)._gmViewRect; } catch (e) { }
-                try { delete (this.plugin as any)._gmViewRect; } catch (e) { }
-              }
-            }
-            // Trigger redraw
-            viewportEl.dispatchEvent(new CustomEvent('gm-rect-updated'));
-          }
-        } catch (e) { }
-      });
-    } catch (e) { }
-  }
-
   async onOpen() {
+    this.initiativeSubscriptions = [
+      this.plugin.combatTracker.onChange(() => this.renderInitiativeOverlay()),
+      this.plugin.combatTracker.onMapVisibilityChange(() => this.renderInitiativeOverlay()),
+    ];
     const container = this.containerEl.children[1] as HTMLElement;
     container.empty();
     container.addClass('dnd-player-map-container');
@@ -1671,14 +1680,6 @@ export class PlayerMapView extends ItemView {
           // Expose sync helper so GM-side code can ask the player view to refresh layout
           try { this.syncCanvasToImage = syncCanvasToImage; } catch (e) { }
 
-            // If a GM-side view rect exists on the plugin, update its scaled pixel bounds so redrawAnnotations can draw it
-            try {
-              const gmRect = (this.plugin as any)._gmViewRect;
-              if (gmRect) {
-                (gmRect as any).__scaledW = img.naturalWidth * this.tabletopScale;
-                (gmRect as any).__scaledH = img.naturalHeight * this.tabletopScale;
-              }
-            } catch {}
         } else {
           // Normal mode: fit to screen
           img.style.maxWidth = '100%';
@@ -1717,7 +1718,7 @@ export class PlayerMapView extends ItemView {
     mapContainer.addEventListener('mousedown', (e: MouseEvent) => {
       if (!this.tabletopMode) return;
       isPanning = true;
-      this.cameraCommandVersion++;
+      this.setCameraFollowing(false);
       // If GM previously requested a specific image top-left, clear it - manual pan takes precedence
       this.tabletopTargetX = null;
       this.tabletopTargetY = null;
@@ -1746,48 +1747,6 @@ export class PlayerMapView extends ItemView {
         isPanning = false;
         mapContainer.style.cursor = this.tabletopMode ? 'grab' : '';
         
-        // Bidirectional sync: report current top-left image coords back to GM
-        if (this.tabletopMode && this.tabletopScale > 0) {
-          // Convert current pan back to image coords accounting for rotation
-          const s = this.tabletopScale || 1;
-          const deg = this.tabletopRotation || 0;
-          const t = (deg * Math.PI) / 180;
-          const c = Math.cos(t);
-          const sn = Math.sin(t);
-
-          // v = -pan
-          const vx = -this.tabletopPanX;
-          const vy = -this.tabletopPanY;
-
-          // [x;y] = R^-1 * v / s  where R^-1 = [ c  sn; -sn  c ]
-          const imageX = Math.round((c * vx + sn * vy) / s);
-          const imageY = Math.round((-sn * vx + c * vy) / s);
-          
-          // Update GM rect position and trigger redraw
-          try {
-            const gmRect = (this.plugin as any)._gmViewRect;
-            if (gmRect) {
-              gmRect.x = Math.max(0, imageX);
-              gmRect.y = Math.max(0, imageY);
-              
-              // Find GM map view and trigger its redraw
-              const leaves = this.plugin.app.workspace.getLeavesOfType('markdown');
-              leaves.forEach((leaf: any) => {
-                try {
-                  const viewportEl = leaf.view?.containerEl?.querySelector('.dnd-map-viewport');
-                  if (viewportEl && (viewportEl as any)._syncPlayerView) {
-                    // Find the annotation canvas and redraw
-                    const canvas = viewportEl.querySelector('.dnd-map-annotation-canvas') as HTMLCanvasElement;
-                    if (canvas) {
-                      // Trigger redraw by dispatching a custom event
-                      viewportEl.dispatchEvent(new CustomEvent('gm-rect-updated'));
-                    }
-                  }
-                } catch (e) { }
-              });
-            }
-          } catch (e) { }
-        }
       }
     };
     mapContainer.addEventListener('mouseup', stopPan);
@@ -1813,8 +1772,6 @@ export class PlayerMapView extends ItemView {
         this.tabletopPanX = 0;
         this.tabletopPanY = 0;
       }
-      // Sync GM view rect visibility based on tabletop mode state
-      this.syncGmViewRectVisibility();
       // Call sync immediately for tabletop mode (dimensions are explicit),
       // then defer for normal mode where layout needs to settle
       syncCanvasToImage();
@@ -1837,15 +1794,24 @@ export class PlayerMapView extends ItemView {
       mediaReadyScheduled = true;
       canvas.width = (img as any).naturalWidth * this._canvasScale;
       canvas.height = (img as any).naturalHeight * this._canvasScale;
-      // Defer one frame so media has been laid out, then sync position
-      const ownerWindow = img.ownerDocument?.defaultView || window;
-      ownerWindow.requestAnimationFrame(() => {
-        if (this.mapImage !== img) return;
+      const finish = () => {
+        if (this.mapImage !== img || this.mapReady) return;
         syncCanvasToImage();
         this.mapReady = true;
+        this.notifyCameraChange();
         const callbacks = this.mapReadyCallbacks.splice(0);
         callbacks.forEach(callback => callback());
-      });
+      };
+      // An occluded popout can have a valid layout while its animation frames
+      // are suspended. Install its camera so it is framed when shown again.
+      if (img.ownerDocument.visibilityState === 'hidden') finish();
+      else {
+        const fallback = setTimeout(finish, 150);
+        (img.ownerDocument.defaultView ?? window).requestAnimationFrame(() => {
+          clearTimeout(fallback);
+          finish();
+        });
+      }
     };
     if (isVideo) {
       img.addEventListener('loadeddata', onPlayerMediaReady, { once: true });
@@ -1908,7 +1874,8 @@ export class PlayerMapView extends ItemView {
     }
     if (cfg.markers) {
       for (const m of cfg.markers as any[]) {
-        if (m.light && FLICKER_LIGHT_TYPES_SET.has(m.light.type)) return true;
+        const light = projectedTokenLight(m);
+        if (light && FLICKER_LIGHT_TYPES_SET.has(light.type)) return true;
       }
     }
     return false;
@@ -2278,10 +2245,7 @@ export class PlayerMapView extends ItemView {
         let visibleToAny = false;
         for (const pt of visionRelevantTokens) {
           // Range check: use max of darkvision + light range
-          let visionFeet = pt.darkvision || 0;
-          if (pt.light) {
-            visionFeet = Math.max(visionFeet, (pt.light.bright || 0) + (pt.light.dim || 0));
-          }
+          const visionFeet = Math.max(pt.darkvision || 0, tokenLightRange(pt));
           const pxPerFt = config.gridSize && config.scale?.value ? config.gridSize / config.scale.value : 1;
           const visionPx = visionFeet * pxPerFt;
           if (visionPx > 0) {
@@ -2515,26 +2479,7 @@ export class PlayerMapView extends ItemView {
         
         // Helper to calculate vision range for a player
         const getVisionRange = (marker: any): number => {
-          let visionRange = 0;
-          if (marker.darkvision && marker.darkvision > 0) {
-            visionRange = Math.max(visionRange, marker.darkvision);
-          }
-          
-          // Check for light as nested object or direct properties
-          let lightBright = 0;
-          let lightDim = 0;
-          if (marker.light) {
-            lightBright = marker.light.bright || 0;
-            lightDim = marker.light.dim || 0;
-          } else if (marker.lightBright !== undefined || marker.lightDim !== undefined) {
-            lightBright = marker.lightBright || 0;
-            lightDim = marker.lightDim || 0;
-          }
-          
-          if (lightBright > 0 || lightDim > 0) {
-            const totalLightRange = lightBright + lightDim;
-            visionRange = Math.max(visionRange, totalLightRange);
-          }
+          const visionRange = Math.max(marker.darkvision || 0, tokenLightRange(marker));
           
           const visionRangePx = visionRange * pixelsPerFootForVision;
           
@@ -2762,14 +2707,7 @@ export class PlayerMapView extends ItemView {
         let visibleToAnyPlayer = false;
         for (const playerMarker of visionRelevantTokens) {
           // Get this player's max vision range in feet
-          let playerVisionFeet = 0;
-          if (playerMarker.darkvision && playerMarker.darkvision > 0) {
-            playerVisionFeet = Math.max(playerVisionFeet, playerMarker.darkvision);
-          }
-          if (playerMarker.light) {
-            const totalLight = (playerMarker.light.bright || 0) + (playerMarker.light.dim || 0);
-            playerVisionFeet = Math.max(playerVisionFeet, totalLight);
-          }
+          const playerVisionFeet = Math.max(playerMarker.darkvision || 0, tokenLightRange(playerMarker));
           
           if (playerVisionFeet <= 0) continue;
           
@@ -2839,6 +2777,9 @@ export class PlayerMapView extends ItemView {
         this.drawWallOcclusion(ctx, _logicalW, _logicalH, config, visionRelevantTokens, sightBlockingWalls);
       }
     }
+    if (!hasFogGlobal && config.dimLightZones?.some((zone: DimLightZone) => zone.active)) {
+      this.drawFogOfWar(ctx, _logicalW, _logicalH, config, getBlockingWalls, true);
+    }
 
     // Redraw tunnel paths ON TOP of fog for underground players
     // This allows them to see the tunnel while surface is covered in fog
@@ -2865,14 +2806,7 @@ export class PlayerMapView extends ItemView {
           const pathIdx = playerMarker.tunnelState?.pathIndex || 0;
           
           // Calculate vision range
-          let visionRange = 0;
-          if (playerMarker.darkvision && playerMarker.darkvision > 0) {
-            visionRange = Math.max(visionRange, playerMarker.darkvision);
-          }
-          if (playerMarker.lightBright !== undefined) {
-            const totalLight = (playerMarker.lightBright || 0) + (playerMarker.lightDim || 0);
-            visionRange = Math.max(visionRange, totalLight);
-          }
+          const visionRange = Math.max(playerMarker.darkvision || 0, tokenLightRange(playerMarker));
           const visionRangePx = visionRange * pixelsPerFootTunnel;
           
           // Draw the visible portion of tunnel
@@ -3010,22 +2944,7 @@ export class PlayerMapView extends ItemView {
           }
 
           // Calculate vision range (darkvision + light sources)
-          let visionRange = 0;
-          if (selectedVisionToken.darkvision && selectedVisionToken.darkvision > 0) {
-            visionRange = Math.max(visionRange, selectedVisionToken.darkvision);
-          }
-          let lightBright = 0;
-          let lightDim = 0;
-          if (selectedVisionToken.light) {
-            lightBright = selectedVisionToken.light.bright || 0;
-            lightDim = selectedVisionToken.light.dim || 0;
-          } else if (selectedVisionToken.lightBright !== undefined || selectedVisionToken.lightDim !== undefined) {
-            lightBright = selectedVisionToken.lightBright || 0;
-            lightDim = selectedVisionToken.lightDim || 0;
-          }
-          if (lightBright > 0 || lightDim > 0) {
-            visionRange = Math.max(visionRange, lightBright + lightDim);
-          }
+          const visionRange = Math.max(selectedVisionToken.darkvision || 0, tokenLightRange(selectedVisionToken));
           const visionRangePx = visionRange * pixelsPerFootForVision;
 
           if (visionRangePx <= 0) {
@@ -3779,126 +3698,9 @@ export class PlayerMapView extends ItemView {
   }
 
   private drawDragRuler(ctx: CanvasRenderingContext2D, config: any) {
-    const origin = config.dragRuler.origin;
-    const current = config.dragRuler.current;
-    const gs = config.gridSize || 70;
-    const ox = config.gridOffsetX || 0;
-    const oy = config.gridOffsetY || 0;
-    const scaleUnit = config.scale?.unit || 'feet';
-    const scaleVal = config.scale?.value || 5;
-
-    // Use pre-computed path data from sync payload, or compute locally
-    let pathCells: { col: number; row: number; dist: number }[] = config.dragRuler.pathCells || [];
-    let totalDist: number = config.dragRuler.totalDist ?? 0;
-    let climbDist: number = config.dragRuler.climbDist ?? 0;
-
-    // If no pre-computed path, compute locally (fallback)
-    if (pathCells.length === 0 && (origin.x !== current.x || origin.y !== current.y)) {
-      const scaleVal = config.scale?.value || 5;
-      const startCol = Math.floor((origin.x - ox) / gs);
-      const startRow = Math.floor((origin.y - oy) / gs);
-      const endCol = Math.floor((current.x - ox) / gs);
-      const endRow = Math.floor((current.y - oy) / gs);
-      if (startCol !== endCol || startRow !== endRow) {
-        let c = startCol, r = startRow;
-        const dc = endCol - startCol, dr = endRow - startRow;
-        const absDc = Math.abs(dc), absDr = Math.abs(dr);
-        const stepC = dc > 0 ? 1 : -1, stepR = dr > 0 ? 1 : -1;
-        let diagCount = 0;
-        if (absDc >= absDr) {
-          let err = absDc / 2;
-          for (let i = 0; i < absDc; i++) {
-            err -= absDr;
-            let movedDiag = false;
-            if (err < 0) { r += stepR; err += absDc; movedDiag = true; }
-            c += stepC;
-            let stepCost: number;
-            if (movedDiag) { diagCount++; stepCost = (diagCount % 2 === 1) ? scaleVal : scaleVal * 2; }
-            else { stepCost = scaleVal; }
-            if (config.difficultTerrain && config.difficultTerrain[`${c},${r}`]) { stepCost *= 2; }
-            totalDist += stepCost;
-            pathCells.push({ col: c, row: r, dist: totalDist });
-          }
-        } else {
-          let err = absDr / 2;
-          for (let i = 0; i < absDr; i++) {
-            err -= absDc;
-            let movedDiag = false;
-            if (err < 0) { c += stepC; err += absDr; movedDiag = true; }
-            r += stepR;
-            let stepCost: number;
-            if (movedDiag) { diagCount++; stepCost = (diagCount % 2 === 1) ? scaleVal : scaleVal * 2; }
-            else { stepCost = scaleVal; }
-            if (config.difficultTerrain && config.difficultTerrain[`${c},${r}`]) { stepCost *= 2; }
-            totalDist += stepCost;
-            pathCells.push({ col: c, row: r, dist: totalDist });
-          }
-        }
-      }
-    }
-
-    if (pathCells.length === 0) return;
-
-    ctx.save();
-
-    // Highlight traversed cells
-    ctx.fillStyle = 'rgba(255, 255, 0, 0.15)';
-    ctx.strokeStyle = 'rgba(255, 255, 0, 0.35)';
-    ctx.lineWidth = 1.5;
-    for (const cell of pathCells) {
-      const cellX = cell.col * gs + ox;
-      const cellY = cell.row * gs + oy;
-      ctx.fillRect(cellX, cellY, gs, gs);
-      ctx.strokeRect(cellX + 0.5, cellY + 0.5, gs - 1, gs - 1);
-    }
-
-    // Dashed ruler line
-    ctx.strokeStyle = '#ffff00';
-    ctx.lineWidth = 3;
-    ctx.setLineDash([8, 4]);
-    ctx.beginPath();
-    ctx.moveTo(origin.x, origin.y);
-    ctx.lineTo(current.x, current.y);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Distance label â€” big pill above current position, with 3D elevation awareness
-    let displayDist: number;
-    if (climbDist > 0) {
-      const raw3D = Math.sqrt(totalDist * totalDist + climbDist * climbDist);
-      displayDist = Math.max(scaleVal, Math.round(raw3D / scaleVal) * scaleVal);
-    } else {
-      displayDist = totalDist;
-    }
-    let labelText = `${displayDist} ${scaleUnit}`;
-    if (climbDist > 0) {
-      labelText += ` (↕${climbDist}ft)`;
-    }
-    ctx.font = 'bold 22px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-
-    const labelX = current.x;
-    const labelY = current.y - gs * 0.8;
-
-    const metrics = ctx.measureText(labelText);
-    const pillPadX = 10;
-    const pillPadY = 5;
-    const pillW = metrics.width + pillPadX * 2;
-    const pillH = 24 + pillPadY * 2;
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.75)';
-    ctx.beginPath();
-    ctx.roundRect(labelX - pillW / 2, labelY - pillH / 2, pillW, pillH, 8);
-    ctx.fill();
-
-    ctx.strokeStyle = '#000000';
-    ctx.lineWidth = 4;
-    ctx.strokeText(labelText, labelX, labelY);
-
-    ctx.fillStyle = '#ffff00';
-    ctx.fillText(labelText, labelX, labelY);
-
-    ctx.restore();
+    const route = config.dragRuler as TokenDragRuler | undefined;
+    if (!route?.points) return;
+    drawTokenDragRoute(ctx, route, config.gridSizeH || config.gridSize || 70, config.scale?.value || 5, config.scale?.unit || 'feet');
   }
 
   private drawAoeEffect(ctx: CanvasRenderingContext2D, aoe: any, config: any) {
@@ -4486,6 +4288,8 @@ export class PlayerMapView extends ItemView {
   }
 
   async onClose() {
+    for (const unsubscribe of this.initiativeSubscriptions.splice(0)) unsubscribe();
+    this.stopCameraAnimation();
     // Cancel flicker animation loop (use correct window context for popout windows)
     if (this._pvFlickerFrameId !== null) {
       (this._pvFlickerWin || window).cancelAnimationFrame(this._pvFlickerFrameId);
@@ -4501,6 +4305,9 @@ export class PlayerMapView extends ItemView {
     if (this.plugin._playerMapViews) {
       this.plugin._playerMapViews.delete(this as any);
     }
+    this.mapReady = false;
+    this.notifyCameraChange();
+    this.cameraListeners.clear();
     
     // Clean up fullscreen event listener
     if ((this as any)._fullscreenChangeHandler) {
@@ -4587,13 +4394,14 @@ export class PlayerMapView extends ItemView {
       allLights.push(...config.lightSources.filter((l: any) => l.active !== false));
     }
     if (config.markers && config.markers.length > 0) {
-      config.markers.forEach((marker: any) => {
-        if (marker.light && marker.light.bright !== undefined && !marker.tunnelState) {
+      config.markers.flatMap((marker: any) => this.expandTokenGroupForVision(marker)).forEach((marker: any) => {
+        const light = projectedTokenLight(marker);
+        if (light && !marker.tunnelState) {
           allLights.push({
             x: marker.position.x,
             y: marker.position.y,
-            bright: marker.light.bright,
-            dim: marker.light.dim
+            bright: light.bright,
+            dim: light.dim
           });
         }
       });
@@ -4663,15 +4471,13 @@ export class PlayerMapView extends ItemView {
           n(member.position?.x || 0); n(member.position?.y || 0);
           n(member.tokenGroupOffset?.x || 0); n(member.tokenGroupOffset?.y || 0);
           n(member.darkvision || 0); n(member.truesight || 0);
-          n(member.light?.bright || 0); n(member.light?.dim || 0);
-          if (member.light?.type) s(member.light.type);
+          mixProjectedTokenLight(member, s);
           n(member.visibleToPlayers ? 1 : 0);
           if (member.layer) s(member.layer);
           if (member.markerId) s(member.markerId);
         }
       }
-      n(m.light?.bright || 0); n(m.light?.dim || 0);
-      if (m.light?.type) s(m.light.type);
+      mixProjectedTokenLight(m, s);
       n(m.visibleToPlayers ? 1 : 0);
       if (m.elevation) { n(m.elevation.height || 0); n(m.elevation.depth || 0); }
       n(m.tunnelState ? 1 : 0);
@@ -4687,6 +4493,7 @@ export class PlayerMapView extends ItemView {
     }
 
     // Standalone light sources
+    mixDimLightZoneDigest(config.dimLightZones, s);
     const lights: any[] = config.lightSources || [];
     n(lights.length);
     for (let i = 0; i < lights.length; i++) {
@@ -4703,8 +4510,10 @@ export class PlayerMapView extends ItemView {
     for (let i = 0; i < regions.length; i++) {
       const r = regions[i];
       if (r.type) s(r.type);
+      if (r.shape) s(r.shape);
       n(r.x || r.cx || 0); n(r.y || r.cy || 0);
       n(r.width || r.radius || 0); n(r.height || 0);
+      if (r.points) s(JSON.stringify(r.points));
     }
 
     // Grid + scale (affects pixelsPerFoot)
@@ -4723,7 +4532,8 @@ export class PlayerMapView extends ItemView {
     ctx: CanvasRenderingContext2D,
     w: number, h: number,
     config: any,
-    getBlockingWalls: () => SightBlockingWalls
+    getBlockingWalls: () => SightBlockingWalls,
+    daylightOutsideZones = false,
   ) {
     const isDragging = !!config.draggingMarkerId;
     const _freezeFlicker = isDragging;
@@ -4771,7 +4581,7 @@ export class PlayerMapView extends ItemView {
     }
 
     // ── Fog atlas cache: skip when the digest is unchanged ──
-    const _fogDigest = this._computeFogDigest(config, w, h, _freezeFlicker);
+    const _fogDigest = this._computeFogDigest(config, w, h, _freezeFlicker) + (daylightOutsideZones ? ":local" : "");
     if (_fogDigest === this._fogAtlasKey && this._fogAtlasCanvas &&
         this._fogAtlasW === w && this._fogAtlasH === h) {
       ctx.drawImage(this._fogAtlasCanvas, 0, 0);
@@ -4822,7 +4632,7 @@ export class PlayerMapView extends ItemView {
     const _mdCtx = _mdMask.getContext('2d');
     if (_mdCtx) {
       _mdCtx.clearRect(0, 0, w, h);
-      for (const region of (config.fogOfWar.regions || [])) {
+      for (const region of (config.fogOfWar?.regions || [])) {
         if (region.type === 'magic-darkness') {
           _hasMagicDarkness = true;
           _mdCtx.globalCompositeOperation = 'source-over';
@@ -4875,7 +4685,8 @@ export class PlayerMapView extends ItemView {
 
     if (markerVisionSources.length > 0) {
       markerVisionSources.forEach((marker: any) => {
-        if (marker.light && marker.light.bright !== undefined) {
+        const light = projectedTokenLight(marker);
+        if (light) {
           // Skip lights from tokens in tunnels
           if (marker.tunnelState) {
             return;
@@ -4883,11 +4694,11 @@ export class PlayerMapView extends ItemView {
           allLights.push({
             x: marker.position.x,
             y: marker.position.y,
-            bright: marker.light.bright,
-            dim: marker.light.dim,
-            type: marker.light.type || '',
-            customColor: marker.light.customColor || undefined,
-            name: marker.light.name || 'Token Light',
+            bright: light.bright,
+            dim: light.dim,
+            type: light.type,
+            customColor: light.customColor,
+            name: light.name || 'Token Light',
             attachedToMarker: marker.id,
             elevation: (marker.elevation?.height || 0) - (marker.elevation?.depth || 0)
           });
@@ -4945,8 +4756,9 @@ export class PlayerMapView extends ItemView {
     const playerVisionCanvas = _canvasPool.acquire(w, h);
     const playerVisionCtx = playerVisionCanvas.getContext('2d');
     
-    if (playerVisionCtx && playerTokens.length > 0) {
+    if (playerVisionCtx) {
       playerVisionCtx.fillStyle = 'white';
+      if (daylightOutsideZones && !playerTokens.length) playerVisionCtx.fillRect(0, 0, w, h);
       playerTokens.forEach((pt: any) => {
         // Normal vision extends very far (simulate infinite by using large radius)
         const normalVisionRadius = 10000; // px, effectively infinite
@@ -4965,6 +4777,35 @@ export class PlayerMapView extends ItemView {
           }
         }
       });
+    }
+
+    // Treat ambient zones as locally dim light. The same wall-limited normal
+    // vision mask used by point lights clips the polygon before it reveals fog.
+    const dimZones: DimLightZone[] = (config.dimLightZones ?? []).filter((zone: DimLightZone) => zone.active);
+    const dimZoneMask = dimZones.length ? _canvasPool.acquire(w, h) : null;
+    const visibleDimMask = dimZoneMask ? _canvasPool.acquire(w, h) : null;
+    const obscuredDimMask = dimZoneMask && config.fogOfWar?.enabled
+      && config.fogOfWar.regions?.some((region: any) => region.type === "hide") ? _canvasPool.acquire(w, h) : null;
+    if (dimZoneMask && visibleDimMask) {
+      const zoneCtx = dimZoneMask.getContext('2d')!;
+      const visibleCtx = visibleDimMask.getContext('2d')!;
+      drawDimLightZoneMask(zoneCtx, dimZones);
+      visibleCtx.drawImage(dimZoneMask, 0, 0);
+      visibleCtx.globalCompositeOperation = 'destination-in';
+      visibleCtx.drawImage(playerVisionCanvas, 0, 0);
+      if (obscuredDimMask) {
+        const obscuredCtx = obscuredDimMask.getContext('2d')!;
+        drawDimLightObscurers(obscuredCtx, config.fogOfWar.regions);
+        obscuredCtx.globalCompositeOperation = 'destination-in';
+        obscuredCtx.drawImage(dimZoneMask, 0, 0);
+        visibleCtx.globalCompositeOperation = 'destination-out';
+        visibleCtx.drawImage(obscuredDimMask, 0, 0);
+      }
+      fogCtx.globalCompositeOperation = 'destination-out';
+      fogCtx.globalAlpha = 1 - DIM_LIGHT_OPACITY;
+      fogCtx.drawImage(visibleDimMask, 0, 0);
+      fogCtx.globalAlpha = 1;
+      fogCtx.globalCompositeOperation = 'source-over';
     }
     
     // Create player DARKVISION mask (for grayscale overlay later)
@@ -5131,12 +4972,24 @@ export class PlayerMapView extends ItemView {
             }
             
             // Draw light with smooth radial gradient (bright â†’ dim â†’ fade)
-            const featherR = totalRadiusPx * 1.06;
+            const customToken = light.attachedToMarker && light.type === 'custom';
+            const featherR = customToken ? totalRadiusPx : totalRadiusPx * 1.06;
             const lightGrad = lightCtx.createRadialGradient(
               light.x, light.y, 0,
               light.x, light.y, featherR
             );
-            if (brightRadiusPx > 0 && dimRadiusPx > 0) {
+            if (customToken) {
+              const dim = `rgba(255,255,255,${1 - DIM_LIGHT_OPACITY})`;
+              const brightBoundary = brightRadiusPx / totalRadiusPx;
+              if (brightRadiusPx > 0) {
+                lightGrad.addColorStop(0, '#fff');
+                lightGrad.addColorStop(brightBoundary, '#fff');
+              }
+              if (dimRadiusPx > 0) {
+                lightGrad.addColorStop(brightBoundary, dim);
+                lightGrad.addColorStop(1, dim);
+              }
+            } else if (brightRadiusPx > 0 && dimRadiusPx > 0) {
               const bR = brightRadiusPx / featherR;
               lightGrad.addColorStop(0, 'rgba(255, 255, 255, 1.0)');
               lightGrad.addColorStop(bR * 0.8, 'rgba(255, 255, 255, 1.0)');
@@ -5258,6 +5111,7 @@ export class PlayerMapView extends ItemView {
       if (_allLightsMask) {
         grayCtx.drawImage(_allLightsMask, 0, 0);
       }
+      if (visibleDimMask) grayCtx.drawImage(visibleDimMask, 0, 0);
 
       // Truesight sees through darkness without the darkvision grayscale tint.
       if (playerTruesightCtx) {
@@ -5299,6 +5153,7 @@ export class PlayerMapView extends ItemView {
       const lcCtx = lightColorCanvas.getContext('2d');
       if (lcCtx) {
         allLights.forEach((light: any, li: number) => {
+          if (light.attachedToMarker && light.type === 'custom' && !light.customColor) return;
           // Resolve colour â€“ default warm yellow for normal lights, cyan for fluorescent
           const defaultHex = getDefaultLightColor(light.type);
           const colHex = light.customColor || defaultHex;
@@ -5452,6 +5307,20 @@ export class PlayerMapView extends ItemView {
     } else {
     }
 
+    // A deliberate hide over a zone still covers the zone after lighting.
+    if (obscuredDimMask) {
+      const hiddenCtx = obscuredDimMask.getContext('2d')!;
+      hiddenCtx.globalCompositeOperation = 'source-in';
+      hiddenCtx.fillStyle = '#000';
+      hiddenCtx.fillRect(0, 0, w, h);
+      _fogCompCtx.drawImage(obscuredDimMask, 0, 0);
+    }
+    if (daylightOutsideZones && dimZoneMask) {
+      _fogCompCtx.globalCompositeOperation = 'destination-in';
+      _fogCompCtx.drawImage(dimZoneMask, 0, 0);
+      _fogCompCtx.globalCompositeOperation = 'source-over';
+    }
+
     // ── Blit composite to main canvas + cache for future frames ──
     ctx.drawImage(_fogComp, 0, 0);
 
@@ -5474,7 +5343,8 @@ export class PlayerMapView extends ItemView {
 
     _canvasPool.release(_fogComp);
     _canvasPool.release(_mdMask);
-    _canvasPool.releaseAll(playerVisionCanvas, playerDarkvisionCanvas, playerTruesightCanvas, grayscaleCanvas, _allLightsMask);
+    _canvasPool.releaseAll(playerVisionCanvas, playerDarkvisionCanvas, playerTruesightCanvas, grayscaleCanvas,
+      _allLightsMask, dimZoneMask, visibleDimMask, obscuredDimMask);
   }
 
   /**

@@ -17,6 +17,8 @@ export const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const LEGACY_AGENT_GUIDE_SHA256 = new Set([
   "e89730fbc8104356eb4688c7137319295adae52f079be4386b42d9ac09f8610b",
   "34ad0bee0373a4e38330bc6cc9ce12d8276b66ae53cbd82c88b08072aed7de37",
+  "f1ec093d2b07476180b2177b931b14d45252a88121241be10fb41945d83e9ca6",
+  "b5643a37b3a8b427e6a3b5e1ec16d59bd0337c9db5e74ee58e2af56270993601",
 ]);
 
 export async function ensureAgentDirectories(plugin: DndCampaignHubPlugin): Promise<void> {

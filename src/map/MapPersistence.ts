@@ -1,7 +1,10 @@
 ﻿import { Notice, TFile, TFolder } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { BATTLEMAP_TEMPLATE_FOLDER } from "./MapCreationModal";
-import { normalizeMapAnnotations } from "./MapFactory";
+import { MAP_SCHEMA_VERSION, normalizeMapAnnotations } from "./MapFactory";
+import { withoutTokenDragPreview } from "./tokenDragPreview";
+import { validateDimLightZone, type DimLightZone } from "./dimLightZones";
+import { findTokenInstance, storedTokenLight, writeTokenLight, type TokenLight } from "./tokenLight";
 
 const SAVE_DEBOUNCE_MS = 1000;
 const TEMPLATE_LINK_FIELDS = ['templateSourceId', 'templateSourceName', 'templateSyncedAt'];
@@ -188,10 +191,70 @@ export function prepareMapAnnotationCreate(plugin: DndCampaignHubPlugin, mapId: 
 	};
 }
 
+/** Patch only zone data against the latest annotation record. UI and agent writes share this queue. */
+export async function replaceMapDimLightZones(
+	plugin: DndCampaignHubPlugin, mapId: string, expected: readonly DimLightZone[], zones: readonly DimLightZone[],
+	beforeWrite?: () => void,
+): Promise<void> {
+	if (!/^[A-Za-z0-9_-]+$/.test(mapId)) throw new Error("Invalid map ID.");
+	if (await _flushMapSave(plugin, mapId)) throw new Error("The map has unsaved changes. Retry after the map saves.");
+	const path = getMapAnnotationPath(plugin, mapId);
+	await mutateAnnotations(plugin, mapId, async () => {
+		await plugin.app.vault.adapter.process(path, current => {
+			const config = JSON.parse(current);
+			const previous = Array.isArray(config.dimLightZones) ? config.dimLightZones : [];
+			const pending = plugin._pendingSaves.get(mapId);
+			if (JSON.stringify(previous) !== JSON.stringify(expected)
+				|| (pending && JSON.stringify(pending.config.dimLightZones ?? []) !== JSON.stringify(expected))) {
+				throw new Error("The map's dim-light zones changed. Reload the zones and retry.");
+			}
+			const validated = zones.map(zone => validateDimLightZone(zone, config.dimensions ?? {}));
+			beforeWrite?.();
+			return JSON.stringify({ ...config, schemaVersion: Math.max(config.schemaVersion || 0, MAP_SCHEMA_VERSION), dimLightZones: validated }, null, 2);
+		});
+		const pending = plugin._pendingSaves.get(mapId);
+		if (pending) pending.config.dimLightZones = structuredClone(zones);
+		plugin.mapController?.publishDimLightZones(mapId, zones);
+	});
+}
+
+/** Apply an agent light edit to the latest saved token without rewriting pending map edits. */
+export async function replaceMapTokenLight(
+	plugin: DndCampaignHubPlugin, mapId: string, instanceId: string,
+	expected: TokenLight | undefined, light: TokenLight | undefined, beforeWrite?: () => void,
+): Promise<void> {
+	if (!/^[A-Za-z0-9_-]+$/.test(mapId)) throw new Error("Invalid map ID.");
+	if (await _flushMapSave(plugin, mapId)) throw new Error("The map has unsaved changes. Retry after the map saves.");
+	await mutateAnnotations(plugin, mapId, async () => {
+		const matchesExpected = (current: TokenLight | undefined) => JSON.stringify(current) === JSON.stringify(expected);
+		await plugin.app.vault.adapter.process(getMapAnnotationPath(plugin, mapId), current => {
+			const config = JSON.parse(current);
+			const token = findTokenInstance(config.markers ?? [], instanceId);
+			const pending = plugin._pendingSaves.get(mapId);
+			const pendingToken = pending && findTokenInstance(withoutTokenDragPreview(pending.config).markers, instanceId);
+			if (!matchesExpected(storedTokenLight(token)) || (pendingToken && !matchesExpected(storedTokenLight(pendingToken)))) {
+				throw new Error("The token light changed. Read its current settings and retry.");
+			}
+			writeTokenLight(token, light);
+			config.schemaVersion = Math.max(config.schemaVersion || 0, MAP_SCHEMA_VERSION);
+			beforeWrite?.();
+			return JSON.stringify(config, null, 2);
+		});
+		const pending = plugin._pendingSaves.get(mapId)?.config;
+		if (pending) {
+			for (const markers of [pending.markers, withoutTokenDragPreview(pending).markers]) {
+				const token = markers.find((marker: { id: string }) => marker.id === instanceId);
+				if (token && matchesExpected(storedTokenLight(token))) writeTokenLight(token, light);
+			}
+		}
+		plugin.mapController?.publishTokenLight(mapId, instanceId, light, expected);
+	});
+}
+
 async function writeMapAnnotations(plugin: DndCampaignHubPlugin, mapId: string, config: any): Promise<void> {
 	// Normalization retains nested references. Serialize before any adapter I/O
 	// so edits during this write cannot change the revision being written.
-	const mapData = normalizeMapAnnotations(config);
+	const mapData = normalizeMapAnnotations(withoutTokenDragPreview(config));
 	mapData.mapId = mapId;
 	mapData.lastModified = new Date().toISOString();
 	let annotationJson = JSON.stringify(mapData, null, 2);
@@ -199,18 +262,20 @@ async function writeMapAnnotations(plugin: DndCampaignHubPlugin, mapId: string, 
 
 	const adapter = plugin.app.vault.adapter;
 	const annotationPath = getMapAnnotationPath(plugin, mapId);
-	// Older open map views can omit template links already saved on disk.
-	if (missingLinkFields.length && await adapter.exists(annotationPath)) {
+	// A normal map save joins this same queue, so a stale renderer cannot undo
+	// a zone-only edit from another view or from the agent API.
+	if (await adapter.exists(annotationPath)) {
 		let existingData: any;
 		try {
 			existingData = JSON.parse(await adapter.read(annotationPath));
 		} catch { /* Missing or corrupt annotations. */ }
 		const linkFields = missingLinkFields.filter(key => hasTemplateLinkValue(existingData?.[key]));
-		if (linkFields.length) {
+		if (linkFields.length || Array.isArray(existingData?.dimLightZones)) {
 			const snapshot = JSON.parse(annotationJson);
 			for (const key of linkFields) {
 				snapshot[key] = existingData[key];
 			}
+			if (Array.isArray(existingData?.dimLightZones)) snapshot.dimLightZones = existingData.dimLightZones;
 			annotationJson = JSON.stringify(snapshot, null, 2);
 		}
 	}
@@ -269,7 +334,7 @@ export async function loadMapAnnotations(plugin: DndCampaignHubPlugin, mapId: st
 	try {
 		const pending = plugin._pendingSaves.get(mapId);
 		if (pending) {
-			return normalizeMapAnnotations(structuredClone(pending.config));
+			return normalizeMapAnnotations(structuredClone(withoutTokenDragPreview(pending.config)));
 		}
 
 		const annotationPath = getMapAnnotationPath(plugin, mapId);

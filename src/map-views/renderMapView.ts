@@ -1,3 +1,18 @@
+import { DimLightZoneEditor, dimLightToolName, dimLightDrawingHint } from "./DimLightZoneEditor";
+import { CustomTokenLightModal, customTokenLightLabel } from "./CustomTokenLightModal";
+import { activeTokenLight, changeTokenLight, storedTokenLight, tokenLightSettings, writeTokenLight, type TokenLight } from "../map/tokenLight";
+import { changeDimLightZones, DIM_LIGHT_OPACITY, type DimLightZone } from "../map/dimLightZones";
+import { drawDimLightZoneMask } from "./drawDimLightZones";
+import { replaceMapDimLightZones } from "../map/MapPersistence";
+import { ProjectionCameraControls } from "./ProjectionCameraControls";
+import type { PlayerMapView } from "./PlayerMapView";
+import { drawTokenDragRoute } from "./drawTokenDragRoute";
+import { beginTokenDragPreview, withoutTokenDragPreview } from "../map/tokenDragPreview";
+import {
+  TokenDragRoute, dragSamples, movementWallBlocks, nextTunnelDragIndex, sameMapPoint, segmentsIntersect,
+  snapTokenPoint, surfaceTokenCollisionRadius, tokenLattice, tokenSweepBlocked, traceGridDrag, traceSurfaceGridDrag, tunnelSweepBlocked,
+  type MapPoint, type TokenDragRuler,
+} from "../map/tokenDragRoute";
 import { App, MarkdownRenderChild, MarkdownRenderer, Menu, Modal, Notice, Setting, TFile, TFolder, WorkspaceLeaf, requestUrl } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { resolveEncounterPartyMembers } from "../encounter/renderEncounterView";
@@ -271,6 +286,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			if (savedData.templateSourceId !== undefined) config.templateSourceId = savedData.templateSourceId;
 			if (savedData.templateSourceName !== undefined) config.templateSourceName = savedData.templateSourceName;
 			if (savedData.templateSyncedAt !== undefined) config.templateSyncedAt = savedData.templateSyncedAt;
+			if (savedData.lastModified !== undefined) config.lastModified = savedData.lastModified;
 			
 			// Ensure grid offset defaults
 			if (config.gridOffsetX === undefined) config.gridOffsetX = 0;
@@ -303,6 +319,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			
 			// Load light sources (Background layer only)
 			config.lightSources = savedData.lightSources || [];
+			config.dimLightZones = savedData.dimLightZones || [];
 			
 			// Load tile elevations (Background layer only)
 			config.tileElevations = savedData.tileElevations || {};
@@ -316,7 +333,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			// Load active layer (defaults to Player)
 			config.activeLayer = savedData.activeLayer || 'Player';
 			config.linkedEncounter = savedData.linkedEncounter || '';
-			config.showInitiativeInPlayerView = savedData.showInitiativeInPlayerView === true && !!config.linkedEncounter;
+			config.showInitiativeInPlayerView = savedData.showInitiativeInPlayerView === true;
 			config.initiativeOverlaySize = ['compact', 'medium', 'large', 'huge', 'fullscreen'].includes(savedData.initiativeOverlaySize)
 				? savedData.initiativeOverlaySize
 				: 'medium';
@@ -369,21 +386,25 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			}
 
 			// Tool state
-    let activeTool: 'pan' | 'select' | 'highlight' | 'draw' | 'ruler' | 'target-distance' | 'eraser' | 'move-grid' | 'marker' | 'aoe' | 'fog' | 'walls' | 'lights' | 'walllight-draw' | 'elevation-paint' | 'difficult-terrain' | 'player-view' | 'poi' | 'terrain-paint' | 'climate-paint' | 'hexcrawl-move' | 'set-start-hex' | 'hex-desc' | 'magic-wand' | 'env-asset' | 'room-annotation' = 'pan';
+    let activeTool: 'pan' | 'select' | 'highlight' | 'draw' | 'ruler' | 'target-distance' | 'eraser' | 'move-grid' | 'marker' | 'aoe' | 'fog' | 'walls' | 'lights' | 'dim-light-zone' | 'walllight-draw' | 'elevation-paint' | 'difficult-terrain' | 'player-view' | 'poi' | 'terrain-paint' | 'climate-paint' | 'hexcrawl-move' | 'set-start-hex' | 'hex-desc' | 'magic-wand' | 'env-asset' | 'room-annotation' = 'pan';
 		// Background editing view — controls which element type is prominent and interactable
 		type BackgroundEditView = 'all' | 'walls' | 'lights' | 'fog' | 'elevation' | 'difficult-terrain' | 'env-assets';
 		let backgroundEditView: BackgroundEditView = 'all';
+		let dimLightEditor: DimLightZoneEditor | undefined;
 		let selectedColor = '#ff0000';
-      // GM player-view rect drag state
-      let gmDragStart: { x: number; y: number } | null = null;
-      let gmDragCurrent: { x: number; y: number } | null = null;
-      let isDraggingGmRect = false;
-      let isMovingGmRect = false; // True when dragging existing rect to move it
 		let selectedMarkerId: string | null = null; // Currently selected marker from library
 		let draggingMarkerIndex = -1; // Index of marker being dragged (-1 = none)
 		let dragOffsetX = 0;
 		let dragOffsetY = 0;
-		let markerDragOrigin: { x: number; y: number } | null = null; // Original position when dragging a marker
+		let tokenDrag: {
+			preview: ReturnType<typeof beginTokenDragPreview>;
+			route: TokenDragRoute;
+			lattice?: ReturnType<typeof tokenLattice>;
+			creatureSize?: number;
+			startTunnelIndex?: number;
+			startLateralOffset?: number;
+			digStart?: TunnelSegment["path"];
+		} | null = null;
 		let _autoPanPrimedForCurrentDrag = false;
 
 		// ── Drag-performance: rAF coalescing & static layer caching ─────────
@@ -624,7 +645,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			let selectedVisionTokenId: string | null = null;
 			// Auto-pan: when enabled, the projected player view auto-centers on
 			// the selected vision token (or fits all player tokens).
-			let _autoPanEnabled = false;
 			let _autoPanDebounce: ReturnType<typeof setTimeout> | null = null;
 			let _autoPanGeneration = 0;
 			// Wall drag state
@@ -1040,7 +1060,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				}
 				const def = marker.markerId ? plugin.markerLibrary.getMarker(marker.markerId) : null;
 				if (def) {
-					if (['player', 'npc', 'creature'].includes(def.type) && def.creatureSize && config.gridSize) {
+					if (['player', 'npc', 'creature'].includes(def.type) && config.gridSize) {
 						const squares = CREATURE_SIZE_SQUARES[getMarkerCreatureSize(marker, def)] || 1;
 						const gsW = config.gridSizeW || config.gridSize;
 						const gsH = config.gridSizeH || config.gridSize;
@@ -1089,10 +1109,11 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					else delete groupMarker[key];
 				});
 				const strongestLight = members.reduce((best: any, member: any) => {
-					if (!member.light) return best;
-					const memberRange = (member.light.bright || 0) + (member.light.dim || 0);
+					const light = activeTokenLight(member);
+					if (!light) return best;
+					const memberRange = light.bright + light.dim;
 					const bestRange = best ? (best.bright || 0) + (best.dim || 0) : 0;
-					return memberRange > bestRange ? member.light : best;
+					return memberRange > bestRange ? light : best;
 				}, null);
 				if (strongestLight) groupMarker.light = JSON.parse(JSON.stringify(strongestLight));
 				else delete groupMarker.light;
@@ -1137,47 +1158,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				if (isCreatureSizedMarker(marker)) marker.creatureSize = size;
 			};
 
-			const movementWallBlocks = (wall: any): boolean => {
-				const type = wall.type || 'wall';
-				if ((type === 'door' || type === 'secret' || type === 'pivotDoor' || type === 'secretPivot') && wall.open) return false;
-				return type !== 'window' || !wall.open;
-			};
-
-			const getMovementWallSegments = () => {
-				return (config.walls || [])
-					.filter((wall: any) => wall?.start && wall?.end && movementWallBlocks(wall))
-					.map((wall: any) => {
-						if (isPivotType(wall.type) && wall.open) {
-							const hinge = (wall.pivotEnd || 'start') === 'start' ? wall.start : wall.end;
-							const free = (wall.pivotEnd || 'start') === 'start' ? wall.end : wall.start;
-							const dx = free.x - hinge.x;
-							const dy = free.y - hinge.y;
-							const dir = wall.openDirection || 1;
-							const rotated = { x: hinge.x - dy * dir, y: hinge.y + dx * dir };
-							return (wall.pivotEnd || 'start') === 'start'
-								? { ...wall, start: hinge, end: rotated }
-								: { ...wall, start: rotated, end: hinge };
-						}
-						return wall;
-					});
-			};
-
-			const segmentsIntersect = (a: { x: number; y: number }, b: { x: number; y: number }, c: { x: number; y: number }, d: { x: number; y: number }): boolean => {
-				const orient = (p: { x: number; y: number }, q: { x: number; y: number }, r: { x: number; y: number }) =>
-					(q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
-				const onSeg = (p: { x: number; y: number }, q: { x: number; y: number }, r: { x: number; y: number }) =>
-					Math.min(p.x, r.x) - 0.001 <= q.x && q.x <= Math.max(p.x, r.x) + 0.001 &&
-					Math.min(p.y, r.y) - 0.001 <= q.y && q.y <= Math.max(p.y, r.y) + 0.001;
-				const o1 = orient(a, b, c);
-				const o2 = orient(a, b, d);
-				const o3 = orient(c, d, a);
-				const o4 = orient(c, d, b);
-				if (Math.abs(o1) < 0.001 && onSeg(a, c, b)) return true;
-				if (Math.abs(o2) < 0.001 && onSeg(a, d, b)) return true;
-				if (Math.abs(o3) < 0.001 && onSeg(c, a, d)) return true;
-				if (Math.abs(o4) < 0.001 && onSeg(c, b, d)) return true;
-				return (o1 > 0) !== (o2 > 0) && (o3 > 0) !== (o4 > 0);
-			};
+			const getMovementWallSegments = () =>
+				(config.walls || []).filter((wall: any) => wall?.start && wall?.end && movementWallBlocks(wall));
 
 			const tokenMoveBlocked = (from: { x: number; y: number }, to: { x: number; y: number }): boolean => {
 				if (Math.abs(from.x - to.x) < 0.001 && Math.abs(from.y - to.y) < 0.001) return false;
@@ -1860,16 +1842,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					: { start: rotated, end: hinge };
 			};
 
-			// Helper function to calculate bounding size of rotated rectangle
-			const getRotatedRectBoundingSize = (rect: any): { w: number; h: number } => {
-				const deg = (rect.rotation || 0);
-				const t = (deg * Math.PI) / 180;
-				const ca = Math.abs(Math.cos(t));
-				const sa = Math.abs(Math.sin(t));
-				const w = ca * rect.w + sa * rect.h;
-				const h = sa * rect.w + ca * rect.h;
-				return { w, h };
-			};
 			// Dynamic Lighting sources state
 			let selectedLightSource: LightSourceType = 'torch';
 			if (!config.lightSources) config.lightSources = [];
@@ -1917,32 +1889,35 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			let updateUndoRedoButtons: () => void = () => {};
 
 			/** Snapshot current annotation arrays using structuredClone (no JSON round-trip). */
-			const _snapshotState = (): HistoryState => ({
-				markers: structuredClone(config.markers || []),
-				walls: structuredClone(config.walls || []),
-				lightSources: structuredClone(config.lightSources || []),
-				drawings: structuredClone(config.drawings || []),
-				fogOfWar: structuredClone(config.fogOfWar || { enabled: true, regions: [] }),
-				highlights: structuredClone(config.highlights || []),
-				aoeEffects: structuredClone(config.aoeEffects || []),
-				tunnels: structuredClone(config.tunnels || []),
-				envAssets: structuredClone(config.envAssets || []),
-				roomAnnotations: structuredClone(config.roomAnnotations || []),
-				roomAnnotationDefaults: structuredClone(config.roomAnnotationDefaults || { badgeSize: 32, fontSize: 14, fontColor: '#111827' }),
-				gridSize: config.gridSize,
-				gridSizeW: config.gridSizeW,
-				gridSizeH: config.gridSizeH,
-				gridOffsetX: config.gridOffsetX ?? 0,
-				gridOffsetY: config.gridOffsetY ?? 0,
-				gridVisible: config.gridVisible,
-				hexTerrains: structuredClone(config.hexTerrains || []),
-				hexClimates: structuredClone(config.hexClimates || []),
-				customTerrainDescriptions: structuredClone(config.customTerrainDescriptions || {}),
-				hexcrawlState: structuredClone(config.hexcrawlState || null),
-				tileElevations: structuredClone(config.tileElevations || {}),
-				difficultTerrain: structuredClone(config.difficultTerrain || {}),
-				poiReferences: structuredClone(config.poiReferences || []),
-			});
+			const _snapshotState = (): HistoryState => {
+				const saved = withoutTokenDragPreview(config);
+				return {
+					markers: structuredClone(saved.markers || []),
+					walls: structuredClone(config.walls || []),
+					lightSources: structuredClone(config.lightSources || []),
+					drawings: structuredClone(config.drawings || []),
+					fogOfWar: structuredClone(config.fogOfWar || { enabled: true, regions: [] }),
+					highlights: structuredClone(config.highlights || []),
+					aoeEffects: structuredClone(saved.aoeEffects || []),
+					tunnels: structuredClone(saved.tunnels || []),
+					envAssets: structuredClone(config.envAssets || []),
+					roomAnnotations: structuredClone(config.roomAnnotations || []),
+					roomAnnotationDefaults: structuredClone(config.roomAnnotationDefaults || { badgeSize: 32, fontSize: 14, fontColor: '#111827' }),
+					gridSize: config.gridSize,
+					gridSizeW: config.gridSizeW,
+					gridSizeH: config.gridSizeH,
+					gridOffsetX: config.gridOffsetX ?? 0,
+					gridOffsetY: config.gridOffsetY ?? 0,
+					gridVisible: config.gridVisible,
+					hexTerrains: structuredClone(config.hexTerrains || []),
+					hexClimates: structuredClone(config.hexClimates || []),
+					customTerrainDescriptions: structuredClone(config.customTerrainDescriptions || {}),
+					hexcrawlState: structuredClone(config.hexcrawlState || null),
+					tileElevations: structuredClone(config.tileElevations || {}),
+					difficultTerrain: structuredClone(config.difficultTerrain || {}),
+					poiReferences: structuredClone(config.poiReferences || []),
+				};
+			};
 
 			/** Restore a snapshot onto the live config. */
 			const _restoreState = (s: HistoryState) => {
@@ -2041,6 +2016,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						};
 						delete duplicate.combatantId;
 						delete duplicate.combatEncounterPath;
+						if (original.light) duplicate.light = { ...original.light };
 						config.markers.push(duplicate);
 						plugin.mapController.notifyTokenPlaced(duplicate.id);
 						selectedElementForDuplication = { type: 'marker', index: config.markers.length - 1 };
@@ -2459,6 +2435,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		];
 		const setBackgroundEditView = (view: BackgroundEditView) => {
 			backgroundEditView = view;
+			if (view !== 'lights') dimLightEditor?.cancel();
 			for (const [k, chip] of Object.entries(bgViewChips)) {
 				chip.toggleClass('active', k === view);
 			}
@@ -2987,6 +2964,18 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			lightsPicker.addClass('hidden');
 			setActiveTool('walllight-draw');
 		});
+		const dimLightBtn = lightsPicker.createEl('button', {
+			cls: 'dnd-fog-action-btn',
+			text: dimLightToolName(),
+			attr: { title: dimLightToolName(), 'aria-label': dimLightToolName() },
+		});
+		dimLightBtn.addEventListener('click', event => {
+			event.stopPropagation();
+			setActiveTool('dim-light-zone');
+			viewport.focus();
+			new Notice(dimLightDrawingHint());
+		});
+
 		// Clear All Lights button
 		const clearLightsBtn = lightsPicker.createEl('button', {
 			cls: 'dnd-map-aoe-shape-btn dnd-fog-action-btn',
@@ -3475,7 +3464,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						tunnelsSectionHeader.removeClass('collapsed');
 						tunnelsContent.removeClass('collapsed');
 					}
-					if (layer !== 'Background' && (activeTool === 'fog' || activeTool === 'walls' || activeTool === 'lights' || activeTool === 'walllight-draw' || activeTool === 'elevation-paint' || activeTool === 'difficult-terrain' || activeTool === 'env-asset')) {
+					if (layer !== 'Background' && (activeTool === 'fog' || activeTool === 'walls' || activeTool === 'lights' || activeTool === 'dim-light-zone' || activeTool === 'walllight-draw' || activeTool === 'elevation-paint' || activeTool === 'difficult-terrain' || activeTool === 'env-asset')) {
 						setActiveTool('pan');
 					}
 					// Terrain/climate canvas follows Background layer visibility
@@ -3526,48 +3515,12 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		pvFsBtn.innerHTML = '🖵 Toggle Fullscreen';
 		pvFsBtn.addEventListener('click', () => {
 			pvDropdown.addClass('hidden');
-			if ((plugin as any)._playerMapViews) {
-				const mapId = config.mapId || resourcePath;
-				(plugin as any)._playerMapViews.forEach((pv: any) => {
-					if ((pv as any).mapId !== mapId) return;
-					try { if (typeof pv.toggleFullscreen === 'function') pv.toggleFullscreen(); } catch (e) {}
-				});
-			}
+			cameraControls?.getSelectedTarget()?.view.toggleFullscreen();
 		});
 
-		// -- View Mode (GM rect drag) --
-		const pvViewModeBtn = pvDropdown.createEl('button', { cls: 'dnd-map-pv-dropdown-item' });
-		pvViewModeBtn.innerHTML = '🔲 View Mode';
-		pvViewModeBtn.addEventListener('click', () => {
-			pvDropdown.addClass('hidden');
-			if (typeof setActiveTool === 'function') {
-				setActiveTool('player-view');
-			}
-		});
+		let cameraControls: ProjectionCameraControls | undefined;
 
 		pvDropdown.createDiv({ cls: 'dnd-map-pv-dropdown-label', text: 'Display' });
-		const pvAutoPanBtn = pvDropdown.createEl('button', {
-			cls: 'dnd-map-pv-toggle-item',
-			attr: {
-				title: 'Auto-pan: keep the projected player view centered on the selected token(s)',
-				type: 'button',
-			},
-		});
-		pvAutoPanBtn.createEl('span', { text: 'Auto-Pan', cls: 'dnd-map-pv-toggle-label' });
-		pvAutoPanBtn.createEl('span', { cls: 'dnd-map-pv-toggle-switch' });
-		const updateAutoPanBtnState = () => {
-			pvAutoPanBtn.toggleClass('active', _autoPanEnabled);
-		};
-		updateAutoPanBtnState();
-		pvAutoPanBtn.addEventListener('click', (e) => {
-			e.stopPropagation();
-			_autoPanEnabled = !_autoPanEnabled;
-			updateAutoPanBtnState();
-			if (_autoPanEnabled) {
-				_applyAutoPan();
-			}
-		});
-
 		const pvInitiativeOverlayBtn = pvDropdown.createEl('button', {
 			cls: 'dnd-map-pv-toggle-item',
 			attr: {
@@ -3653,40 +3606,25 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		// -- Separator --
 		const pvSep = pvDropdown.createDiv({ cls: 'dnd-map-pv-dropdown-sep' });
 
-		// -- Calibrate --
-		const pvCalBtn = pvDropdown.createEl('button', { cls: 'dnd-map-pv-dropdown-item' });
-		pvCalBtn.innerHTML = '🎯 Calibrate';
+		const pvCalBtn = pvDropdown.createEl('button', { cls: 'dnd-map-pv-dropdown-item', text: 'Calibrate displays…' });
 		pvCalBtn.addEventListener('click', () => {
 			pvDropdown.addClass('hidden');
-			new TabletopCalibrationModal(plugin.app, plugin, window, () => {
-				try {
-					if ((plugin as any)._playerMapViews) {
-						const mapId = config.mapId || resourcePath;
-						(plugin as any)._playerMapViews.forEach((pv: any) => {
-							if ((pv as any).mapId !== mapId) return;
-							try {
-								const cal = plugin.settings.tabletopCalibration;
-								const gridSize = ((config?.gridSizeW || config?.gridSize || 0) + (config?.gridSizeH || config?.gridSize || 0)) / 2;
-								if (cal && gridSize > 0) {
-									const calibratedScale = (cal.pixelsPerMm * cal.miniBaseMm) / gridSize;
-									const safeScale = Math.max(0.001, Math.min(100, calibratedScale));
-									if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(safeScale as number);
-									else pv.tabletopScale = safeScale;
-									if (typeof pv.syncCanvasToImage === 'function') pv.syncCanvasToImage();
-								}
-							} catch (e) {}
-						});
-					}
-				} catch (e) {}
+			const target = cameraControls?.getSelectedTarget();
+			const playerWindow = target?.view.containerEl.ownerDocument.defaultView;
+			new TabletopCalibrationModal(plugin.app, plugin, playerWindow ?? viewport.ownerDocument.defaultView ?? window, calibration => {
+				if (target?.screenKey) void plugin.projectionManager?.saveMapCameraCalibration(target.screenKey, config.mapId || resourcePath, calibration)
+					.catch(error => new Notice(error instanceof Error ? error.message : String(error)));
 			}).open();
 		});
 
 		// -- Helpers for projection mode buttons --
 		const buildMapPayload = () => ({
+			mapId: config.mapId || resourcePath, imageFile: config.imageFile,
+			dimensions: config.dimensions, lastModified: config.lastModified, templateSyncedAt: config.templateSyncedAt,
 			markers: config.markers, drawings: config.drawings,
 			highlights: config.highlights, aoeEffects: config.aoeEffects,
 			fogOfWar: config.fogOfWar, walls: config.walls,
-			lightSources: config.lightSources, tunnels: config.tunnels,
+			lightSources: config.lightSources, dimLightZones: config.dimLightZones, tunnels: config.tunnels,
 			poiReferences: config.poiReferences, gridType: config.gridType,
 			gridSize: config.gridSize,
 			gridSizeW: config.gridSizeW,
@@ -3697,7 +3635,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			name: config.name, isVideo: config.isVideo, type: config.type,
 			showInitiativeInPlayerView: config.showInitiativeInPlayerView === true,
 			initiativeOverlaySize: config.initiativeOverlaySize || 'medium',
-			combatState: config.showInitiativeInPlayerView === true ? plugin.combatTracker.getState() : null
 		});
 
 		/** Launch a projection in the given mode, picking a screen first if needed. */
@@ -3724,17 +3661,20 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 
 			const mapId = config.mapId || resourcePath;
 			const payload = buildMapPayload();
-			const centerPlayersWhenReady = () => _applyAutoPan(true);
+			const projectTo = (screen: (typeof screens)[number]) => pm.project(mapId, payload, resourcePath, screen, mode, () => {
+				const target = pm.getMapCameraTargets(mapId).find(entry => entry.screenKey === screenKey(screen));
+				if (target) _applyAutoPan(true, target.view);
+			});
 
 			// Single screen: project directly (skip menu)
 			// Single available screen & no multi-screen API: project directly
 			if (available.length === 1 && switchable.length === 0 && !isMultiScreenSupported()) {
-				await pm.project(mapId, payload, resourcePath, available[0]!, mode, centerPlayersWhenReady);
+				await projectTo(available[0]!);
 				return;
 			}
 			// Only a switchable screen and nothing else available
 			if (available.length === 0 && switchable.length === 1 && !isMultiScreenSupported()) {
-				await pm.project(mapId, payload, resourcePath, switchable[0]!, mode, centerPlayersWhenReady);
+				await projectTo(switchable[0]!);
 				return;
 			}
 
@@ -3745,7 +3685,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				menu.addItem((item) => {
 					item.setTitle(label);
 					item.onClick(async () => {
-						await pm.project(mapId, payload, resourcePath, screen, mode, centerPlayersWhenReady);
+						await projectTo(screen);
 					});
 				});
 			}
@@ -3754,7 +3694,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				menu.addItem((item) => {
 					item.setTitle(`🔄 Switch ${screen.label} (Combat → Map)`);
 					item.onClick(async () => {
-						await pm.project(mapId, payload, resourcePath, screen, mode, centerPlayersWhenReady);
+						await projectTo(screen);
 					});
 				});
 			}
@@ -3800,8 +3740,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			pvProjActions.createDiv({ cls: 'dnd-map-pv-dropdown-sep' });
 
 			// Find projection of THIS map (if any)
-			const thisMapProj = pm.getProjectionForMap(currentMapId);
-
 			const mapPayload = buildMapPayload();
 
 			// A handout temporarily replaces the primary projection view. Offer a
@@ -3866,24 +3804,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			const pm = plugin.projectionManager;
 			const currentMapId = config.mapId || resourcePath;
 			const thisMapProj = pm?.getProjectionForMap(currentMapId);
-			const projMode = thisMapProj?.state?.mode;
-
-			// Hide "Open Player View" if this map is already projected
 			pvOpenBtn.toggleClass('hidden', !!thisMapProj);
-
-			// Hide project buttons when this map is already projected
-			pvBattleBtn.toggleClass('hidden', !!thisMapProj);
-			pvFreeBtn.toggleClass('hidden', !!thisMapProj);
-
-			// View Mode: only available when projecting in Free Mode
-			// (no projection → show for local PV use; Battle → hidden)
-			const showViewMode = !thisMapProj || projMode === 'free';
-			pvViewModeBtn.toggleClass('hidden', !showViewMode);
-
-			// Calibrate: relevant for Battle Mode or no projection
-			const showCalibrate = !thisMapProj || projMode === 'battle';
-			pvCalBtn.toggleClass('hidden', !showCalibrate);
-			updateAutoPanBtnState();
+			cameraControls?.refreshTargets();
 			updateInitiativeOverlayBtnState();
 			updateInitiativeSizeBtnState();
 			updateEncounterStatus();
@@ -3909,12 +3831,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			}
 		});
 		
-		// ── Auto-Pan: compute target viewport and smoothly animate PV ─────
-		// When enabled, this function determines the center point and zoom
-		// level for the projected player view based on the current vision
-		// selection (single token or all players). It uses a "tactical
-		// awareness" radius for single tokens (enough map to make decisions)
-		// and a bounding-box fit for multiple tokens.
+		// Retain the existing vision-aware follow target and leave each display's zoom intact.
 		const _cancelPendingAutoPan = () => {
 			_autoPanGeneration++;
 			if (_autoPanDebounce !== null) {
@@ -3923,29 +3840,17 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			}
 		};
 
-		const _applyAutoPan = (immediate = false) => {
-			if (!_autoPanEnabled) return;
-			const generation = ++_autoPanGeneration;
-
-			// Clear any pending debounce
-			if (_autoPanDebounce !== null) {
-				clearTimeout(_autoPanDebounce);
-				_autoPanDebounce = null;
-			}
-
+		const _applyAutoPan = (immediate = false, onlyView?: PlayerMapView) => {
+			const currentMapId = config.mapId || resourcePath;
+			const followingViews = () => plugin.projectionManager?.getMapCameraTargets(currentMapId)
+				.map(target => target.view).filter(view => (!onlyView || onlyView === view) && view.isCameraFollowing()) ?? [];
+			if (!followingViews().length) return;
+			_cancelPendingAutoPan();
+			const generation = _autoPanGeneration;
 			const run = () => {
 				if (generation !== _autoPanGeneration) return;
-				const pm = plugin.projectionManager;
-				if (!pm) return;
-				const currentMapId = config.mapId || resourcePath;
-				// Only act when a free-mode projection is active for this map
-				const proj = pm.getProjectionForMap(currentMapId);
-				if (!proj || proj.state?.mode !== 'free') return;
-
-				const pv = Array.from(plugin._playerMapViews).find(
-					(v: any) => v.getMapId?.() === currentMapId || (v as any).mapId === currentMapId
-				) as any;
-				if (!pv) return;
+				const views = followingViews();
+				if (!views.length) return;
 
 				const avgGridSize = ((config.gridSizeW || config.gridSize || 50)
 					+ (config.gridSizeH || config.gridSize || 50)) / 2;
@@ -4085,139 +3990,28 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					return isAutoPanEligible(m);
 				});
 
-				const vpSize = typeof pv.getViewportSize === 'function'
-					? pv.getViewportSize()
-					: { width: 1920, height: 1080 };
-				const vpW = vpSize.width;
-				const vpH = vpSize.height;
-				const getAutoPanSafeViewport = () => {
-					const padding = 24;
-					const full = { x: 0, y: 0, w: vpW, h: vpH };
-					if (config.showInitiativeInPlayerView !== true || typeof pv.getInitiativeOverlayRect !== 'function') {
-						return full;
-					}
-					const overlay = pv.getInitiativeOverlayRect();
-					if (!overlay) return full;
-
-					const rightArea = {
-						x: Math.min(vpW - 120, overlay.right + padding),
-						y: 0,
-						w: Math.max(120, vpW - (overlay.right + padding)),
-						h: vpH,
-					};
-					if (rightArea.w >= vpW * 0.35) return rightArea;
-
-					const bottomArea = {
-						x: 0,
-						y: Math.min(vpH - 120, overlay.bottom + padding),
-						w: vpW,
-						h: Math.max(120, vpH - (overlay.bottom + padding)),
-					};
-					if (bottomArea.h >= vpH * 0.35) return bottomArea;
-
-					return full;
-				};
-				const safeViewport = getAutoPanSafeViewport();
-
-				let targetCx: number;
-				let targetCy: number;
-				let targetScale: number;
-				const fitScaleForBox = (boxW: number, boxH: number): number => {
-					return Math.min(safeViewport.w / boxW, safeViewport.h / boxH);
-				};
-
-				if (selectedVisionTokenId) {
-					// ── Single token: fit the wall-clipped vision footprint ──
-					const marker = findMarkerOrGroupBySelectionId(selectedVisionTokenId);
-					if (isAutoPanEligible(marker)) {
-						const box = getSingleTokenAutoPanBox(marker);
-						targetCx = box.cx;
-						targetCy = box.cy;
-						targetScale = fitScaleForBox(box.w, box.h);
-					} else {
-						const playerTokens = visionTokens.filter((m: any) => m.position);
-						if (playerTokens.length === 0) return;
-						if (playerTokens.length === 1) {
-							const box = getSingleTokenAutoPanBox(playerTokens[0]);
-							targetCx = box.cx;
-							targetCy = box.cy;
-							targetScale = fitScaleForBox(box.w, box.h);
-						} else {
-							let minX = Infinity, maxX = -Infinity;
-							let minY = Infinity, maxY = -Infinity;
-							for (const m of playerTokens) {
-								minX = Math.min(minX, m.position.x);
-								maxX = Math.max(maxX, m.position.x);
-								minY = Math.min(minY, m.position.y);
-								maxY = Math.max(maxY, m.position.y);
-							}
-							const padding = 6 * avgGridSize;
-							minX -= padding;
-							maxX += padding;
-							minY -= padding;
-							maxY += padding;
-							const boxW = maxX - minX;
-							const boxH = maxY - minY;
-							targetCx = (minX + maxX) / 2;
-							targetCy = (minY + maxY) / 2;
-							targetScale = fitScaleForBox(boxW, boxH);
-						}
-					}
+				const selected = selectedVisionTokenId ? findMarkerOrGroupBySelectionId(selectedVisionTokenId) : null;
+				const tokens = isAutoPanEligible(selected) ? [selected] : visionTokens;
+				if (!tokens.length) return;
+				let center: { x: number; y: number };
+				if (tokens.length === 1) {
+					const area = getSingleTokenAutoPanBox(tokens[0]);
+					center = { x: area.cx, y: area.cy };
 				} else {
-					// ── All Players: fit bounding box with comfortable padding ──
-					const playerTokens = visionTokens.filter((m: any) => m.position);
-					if (playerTokens.length === 0) return;
-
-					if (playerTokens.length === 1) {
-						// Only one player token: treat like single-token view
-						const box = getSingleTokenAutoPanBox(playerTokens[0]);
-						targetCx = box.cx;
-						targetCy = box.cy;
-						targetScale = fitScaleForBox(box.w, box.h);
-					} else {
-						// Compute bounding box
-						let minX = Infinity, maxX = -Infinity;
-						let minY = Infinity, maxY = -Infinity;
-						for (const m of playerTokens) {
-							minX = Math.min(minX, m.position.x);
-							maxX = Math.max(maxX, m.position.x);
-							minY = Math.min(minY, m.position.y);
-							maxY = Math.max(maxY, m.position.y);
-						}
-						// Add padding: 6 grid squares on each side
-						const padding = 6 * avgGridSize;
-						minX -= padding;
-						maxX += padding;
-						minY -= padding;
-						maxY += padding;
-
-						const boxW = maxX - minX;
-						const boxH = maxY - minY;
-
-						targetCx = (minX + maxX) / 2;
-						targetCy = (minY + maxY) / 2;
-						targetScale = fitScaleForBox(boxW, boxH);
-					}
+					const xs = tokens.map((marker: any) => marker.position.x);
+					const ys = tokens.map((marker: any) => marker.position.y);
+					center = { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 };
+				}
+				for (const view of views) {
+					const overlay = config.showInitiativeInPlayerView === true ? view.getInitiativeOverlayRect() : null;
+					const { width, height } = view.getViewportSize();
+					const right = overlay ? overlay.right + 24 : width;
+					const bottom = overlay ? overlay.bottom + 24 : height;
+					const point = width - right >= width * 0.35 ? { x: (width + right) / 2, y: height / 2 }
+						: height - bottom >= height * 0.35 ? { x: width / 2, y: (height + bottom) / 2 } : undefined;
+					view.followProjectionCamera(center.x, center.y, point);
 				}
 
-				// Clamp scale to stable tactical bounds. The upper bound keeps the
-				// rendered grid from becoming comically large on small rooms while
-				// still allowing closer views on low-resolution maps.
-				const maxAutoScale = Math.max(0.35, Math.min(1.8, 110 / avgGridSize));
-				targetScale = Math.max(0.05, Math.min(maxAutoScale, targetScale));
-
-				// Animate
-				const safeCenterX = safeViewport.x + safeViewport.w / 2;
-				const safeCenterY = safeViewport.y + safeViewport.h / 2;
-				if (typeof pv.smoothPanAndZoomToViewportPoint === 'function') {
-					pv.smoothPanAndZoomToViewportPoint(targetCx, targetCy, targetScale, safeCenterX, safeCenterY, 600);
-				} else if (typeof pv.smoothPanAndZoomTo === 'function') {
-					pv.smoothPanAndZoomTo(targetCx, targetCy, targetScale, 600);
-				} else {
-					// Fallback: set scale then pan
-					if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(targetScale);
-					if (typeof pv.smoothPanToImageCoords === 'function') pv.smoothPanToImageCoords(targetCx, targetCy, 600);
-				}
 			};
 
 			if (immediate) {
@@ -4234,24 +4028,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		const _syncPlayerViewImmediate = (opts?: { forceFullUpdate?: boolean }) => {
 			_pvSyncScheduled = false;
 			if (plugin._playerMapViews && plugin._playerMapViews.size > 0) {
-				// Build drag ruler data if a marker is being dragged
-				let dragRuler: { origin: { x: number; y: number }; current: { x: number; y: number }; pathCells?: { col: number; row: number; dist: number }[]; totalDist?: number; climbDist?: number; markerId?: string; visibleToPlayers?: boolean } | null = null;
-				if (markerDragOrigin && draggingMarkerIndex >= 0 && config.markers[draggingMarkerIndex]) {
-					const draggedMarker = config.markers[draggingMarkerIndex];
-					if ((draggedMarker.layer || 'Player') !== 'DM') {
-						const currentPos = draggedMarker.position;
-						const pathResult = computeGridMovePath(markerDragOrigin, currentPos);
-						dragRuler = {
-							origin: { x: markerDragOrigin.x, y: markerDragOrigin.y },
-							current: { x: currentPos.x, y: currentPos.y },
-							pathCells: pathResult.cells,
-							totalDist: pathResult.totalDist,
-							climbDist: pathResult.climbDist,
-							markerId: draggedMarker.markerId,
-							visibleToPlayers: markerContributesPlayerVision(draggedMarker)
-						};
-					}
-				}
+				const draggedMarker = tokenDrag?.preview.marker;
+				const dragRuler: TokenDragRuler | null = tokenDrag && draggedMarker && draggedMarker.layer !== 'DM'
+					? { ...measureTokenDrag(tokenDrag), markerId: draggedMarker.markerId, visibleToPlayers: markerContributesPlayerVision(draggedMarker) }
+					: null;
 				// Build measure ruler data if ruler is active
 				let measureRuler: { start: { x: number; y: number }; end: { x: number; y: number } } | null = null;
 				if (rulerStart && rulerEnd && rulerComplete) {
@@ -4290,6 +4070,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					fogOfWar: config.fogOfWar,
 					walls: config.walls,
 					lightSources: config.lightSources,
+					dimLightZones: config.dimLightZones,
 					tunnels: config.tunnels,
 					poiReferences: config.poiReferences,
 					gridType: config.gridType,
@@ -4304,7 +4085,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					type: config.type,
 					showInitiativeInPlayerView: config.showInitiativeInPlayerView === true,
 					initiativeOverlaySize: config.initiativeOverlaySize || 'medium',
-					combatState: config.showInitiativeInPlayerView === true ? plugin.combatTracker.getState() : null,
 					dragRuler: dragRuler,
 					measureRuler: measureRuler,
 					targetDistRuler: targetDistRuler,
@@ -4372,21 +4152,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			const ownerWin = viewport.ownerDocument?.defaultView ?? window;
 			ownerWin.requestAnimationFrame(() => _syncPlayerViewImmediate());
 		};
-
-		const initiativeOverlayUnsub = plugin.combatTracker.onChange(() => {
-			if (config.showInitiativeInPlayerView === true) {
-				_syncPlayerViewImmediate({ forceFullUpdate: true });
-			}
-		});
-		const initiativeOverlayObserver = new MutationObserver(() => {
-			if (!viewport.isConnected) {
-				initiativeOverlayUnsub();
-				initiativeOverlayObserver.disconnect();
-			}
-		});
-		if (viewport.parentElement) {
-			initiativeOverlayObserver.observe(viewport.parentElement, { childList: true });
-		}
 
 		// ── Projection status indicator ──────────────────────────────────
 		// Shows a pulsing green badge on the GM viewport when projection(s)
@@ -4459,6 +4224,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						fogOfWar: config.fogOfWar,
 						walls: config.walls,
 						lightSources: config.lightSources,
+					dimLightZones: config.dimLightZones,
 						tunnels: config.tunnels,
 						poiReferences: config.poiReferences,
 						gridType: config.gridType,
@@ -4473,41 +4239,18 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						type: config.type,
 						showInitiativeInPlayerView: config.showInitiativeInPlayerView === true,
 						initiativeOverlaySize: config.initiativeOverlaySize || 'medium',
-						combatState: config.showInitiativeInPlayerView === true ? plugin.combatTracker.getState() : null
 					},
 					imageResourcePath: resourcePath
 				}
 			});
 
-      // After opening a player view, if we have a GM-side viewRect, push its position to the new view
-      if ((viewport as any)._gmViewRect) {
-        const rect = (viewport as any)._gmViewRect as any;
-        // Delay a frame to allow player view to initialize
-        setTimeout(() => {
-          const pv = popoutLeaf.view as any;
-          if (pv && typeof pv.setTabletopPanFromImageCoords === 'function') {
-            try {
-              // compute and set PV scale so GM indicator maps to PV viewport
-              try {
-                const bounds = getRotatedRectBoundingSize(rect);
-                const wrap = (pv as any)?.mapContainer as HTMLElement | undefined;
-                if (wrap && bounds.w > 0 && bounds.h > 0) {
-                  const r = wrap.getBoundingClientRect();
-                  const desiredScale = Math.max(0.001, Math.min(100, Math.min(r.width / bounds.w, r.height / bounds.h)));
-                  if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(desiredScale as number);
-                  else (pv as any).tabletopScale = desiredScale;
-                }
-              } catch (e) { }
+			const playerView = popoutLeaf.view as PlayerMapView;
+			playerView.onMapReady(() => {
+				if (playerView.getCameraCommandVersion() === 0) playerView.fitProjectionCamera();
+				cameraControls?.refreshTargets();
+			});
+			cameraControls?.refreshTargets();
 
-              // Send rectangle center to player view (center-based approach)
-              const centerX = rect.x + rect.w / 2;
-              const centerY = rect.y + rect.h / 2;
-              pv.setTabletopPanFromImageCoords(centerX, centerY);
-            } catch (e) { }
-          }
-        }, 50);
-      }
-			
 			// Initial sync after a short delay to ensure player view is ready
 			setTimeout(() => {
 				if ((viewport as any)._syncPlayerView) {
@@ -4611,7 +4354,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		let startX = 0;
 		let startY = 0;
 		// Middle mouse button temporary pan state
-		let previousToolBeforePan: 'pan' | 'select' | 'highlight' | 'draw' | 'ruler' | 'target-distance' | 'eraser' | 'move-grid' | 'marker' | 'aoe' | 'fog' | 'walls' | 'lights' | 'walllight-draw' | 'elevation-paint' | 'difficult-terrain' | 'player-view' | 'poi' | 'terrain-paint' | 'climate-paint' | 'hexcrawl-move' | 'set-start-hex' | 'hex-desc' | 'magic-wand' | 'env-asset' | 'room-annotation' | null = null;
+		let previousToolBeforePan: 'pan' | 'select' | 'highlight' | 'draw' | 'ruler' | 'target-distance' | 'eraser' | 'move-grid' | 'marker' | 'aoe' | 'fog' | 'walls' | 'lights' | 'dim-light-zone' | 'walllight-draw' | 'elevation-paint' | 'difficult-terrain' | 'player-view' | 'poi' | 'terrain-paint' | 'climate-paint' | 'hexcrawl-move' | 'set-start-hex' | 'hex-desc' | 'magic-wand' | 'env-asset' | 'room-annotation' | null = null;
 		let isTemporaryPan = false;
 		let gridCanvas: HTMLCanvasElement | null = null;
 		let terrainCanvas: HTMLCanvasElement | null = null;
@@ -5056,12 +4799,12 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			// animation frame only trigger ONE redraw (the last state wins).
 			const _requestDragRedraw = () => {
 				if (_dragRedrawRafId) return; // already scheduled
-				_dragRedrawRafId = requestAnimationFrame(() => {
+				_dragRedrawRafId = (viewport.ownerDocument.defaultView ?? window).requestAnimationFrame(() => {
 					_dragRedrawRafId = 0;
 					if (draggingMarkerIndex >= 0) {
 						_dragRedrawFast();
 						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-						if (!_autoPanPrimedForCurrentDrag) {
+						if (!_autoPanPrimedForCurrentDrag && (tokenDrag?.route.points.length ?? 0) > 1) {
 							_autoPanPrimedForCurrentDrag = true;
 							_applyAutoPan(true);
 						}
@@ -5132,17 +4875,18 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				if (!draggedMarker) return;
 
 				// 1. Light glow
-				if (draggedMarker.light && draggedMarker.light.bright !== undefined) {
+				const draggedLight = activeTokenLight(draggedMarker);
+				if (draggedLight) {
 					const _gsAvgLight = ((config.gridSizeW || config.gridSize || 70) + (config.gridSizeH || config.gridSize || 70)) / 2;
 					const pxPerFt = _gsAvgLight && config.scale?.value ? _gsAvgLight / config.scale.value : 1;
-					const baseBrightPx = draggedMarker.light.bright * pxPerFt;
-					const baseDimPx = draggedMarker.light.dim * pxPerFt;
+					const baseBrightPx = draggedLight.bright * pxPerFt;
+					const baseDimPx = draggedLight.dim * pxPerFt;
 					const flicker = STATIC_LIGHT_MODULATION;
 					const brightR = baseBrightPx * flicker.radius;
 					const dimR = baseDimPx * flicker.radius;
 					const totalR = brightR + dimR;
 					if (totalR > 0) {
-						const mlc = hexToRgb(draggedMarker.light.customColor || getDefaultLightColor(draggedMarker.light.type));
+						const mlc = hexToRgb(draggedLight.customColor || getDefaultLightColor(draggedLight.type));
 						const mlcD = { r: Math.floor(mlc.r * 0.7), g: Math.floor(mlc.g * 0.7), b: Math.floor(mlc.b * 0.7) };
 						ctx.globalAlpha = flicker.alpha;
 						const grad = ctx.createRadialGradient(
@@ -5207,7 +4951,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				drawMarker(ctx, draggedMarker);
 
 				// 5. Drag ruler + tunnel preview + movement path
-				if (markerDragOrigin) {
+				if (tokenDrag) {
 					const currentPos = draggedMarker.position;
 
 					// Tunnel preview
@@ -5234,7 +4978,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						}
 					}
 
-					drawMovementPath(ctx, markerDragOrigin, currentPos);
+					drawActiveTokenRoute(ctx, tokenDrag);
 				}
 			};
 
@@ -5421,9 +5165,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					const pixelsPerFoot = _gsAvgLights && config.scale?.value ? _gsAvgLights / config.scale.value : 1;
 					config.markers.forEach((marker: any, mIdx: number) => {
 						if (_buildingStaticLayer && mIdx === draggingMarkerIndex) return; // drawn in overlay
-						if (marker.light && marker.light.bright !== undefined) {
-							const baseBrightPx = marker.light.bright * pixelsPerFoot;
-							const baseDimPx = marker.light.dim * pixelsPerFoot;
+						const markerLight = activeTokenLight(marker);
+						if (markerLight) {
+							const baseBrightPx = markerLight.bright * pixelsPerFoot;
+							const baseDimPx = markerLight.dim * pixelsPerFoot;
 							// Viewport cull: skip light glow entirely outside view
 							const _maxLightR = (baseBrightPx + baseDimPx) * 1.15; // flicker margin
 							if (!_inViewCircle(marker.position.x, marker.position.y, _maxLightR)) return;
@@ -5435,7 +5180,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 							const totalRadiusPx = brightRadiusPx + dimRadiusPx;
 							
 							// Resolve light colour
-							const mlc = hexToRgb(marker.light.customColor || getDefaultLightColor(marker.light.type));
+							const mlc = hexToRgb(markerLight.customColor || getDefaultLightColor(markerLight.type));
 							const mlcDim = { r: Math.floor(mlc.r * 0.7), g: Math.floor(mlc.g * 0.7), b: Math.floor(mlc.b * 0.7) };
 							
 							// Draw light glow behind marker with smooth gradient
@@ -6778,55 +6523,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					});
 				}
 
-        // Draw GM-side player view rectangle only when View Mode tool is active
-        // (keeps it out of the way during normal map editing)
-        try {
-          const gmRect = activeTool === 'player-view' ? ((plugin as any)._gmViewRect || (viewport as any)._gmViewRect) : null;
-          if (gmRect && gmRect.w && gmRect.h) {
-            ctx.save();
-            
-            const rotation = gmRect.rotation || 0;
-            const centerX = gmRect.x + gmRect.w / 2;
-            const centerY = gmRect.y + gmRect.h / 2;
-            
-            // Draw the indicator with rotation. The sign here determines visual alignment:
-            // +rotation: rotates indicator same direction as player view (image rotation)
-            // -rotation: rotates indicator opposite direction (viewport rotation)
-            // Current: using +rotation - test to verify correct alignment with player viewport
-            ctx.translate(centerX, centerY);
-            ctx.rotate(((rotation || 0) * Math.PI) / 180);
-            
-            // Draw rotated rectangle (centered at origin)
-            ctx.strokeStyle = '#00ffff';
-            ctx.lineWidth = 4;
-            ctx.setLineDash([10, 5]);
-            ctx.strokeRect(-gmRect.w / 2, -gmRect.h / 2, gmRect.w, gmRect.h);
-            
-            // Draw rotation indicator arrow (pointing to "up" direction of player view)
-            const arrowLen = Math.min(gmRect.w, gmRect.h) * 0.12;
-            ctx.strokeStyle = '#00ffff';
-            ctx.fillStyle = '#00ffff';
-            ctx.lineWidth = 3;
-            ctx.setLineDash([]);
-            
-            // Arrow shaft pointing up (this shows which way is "up" on the player screen)
-            ctx.beginPath();
-            ctx.moveTo(0, 0);
-            ctx.lineTo(0, -arrowLen);
-            ctx.stroke();
-            
-            // Arrow head
-            ctx.beginPath();
-            ctx.moveTo(0, -arrowLen);
-            ctx.lineTo(-arrowLen * 0.3, -arrowLen * 0.7);
-            ctx.lineTo(arrowLen * 0.3, -arrowLen * 0.7);
-            ctx.closePath();
-            ctx.fill();
-            
-            ctx.restore();
-          }
-        } catch (e) { }
-				
 				// Draw hexcrawl party position marker (visible on Player layer for GM)
 				if (config.hexcrawlState && config.hexcrawlState.enabled && config.hexcrawlState.partyPosition &&
 					(config.gridType === 'hex-horizontal' || config.gridType === 'hex-vertical') &&
@@ -6939,7 +6635,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				}
 
 				// Draw marker drag ruler (skip when building static layer — drawn in overlay)
-				if (markerDragOrigin && draggingMarkerIndex >= 0 && !_buildingStaticLayer) {
+				if (tokenDrag && draggingMarkerIndex >= 0 && !_buildingStaticLayer) {
 					const draggedMarker = config.markers[draggingMarkerIndex];
 					const currentPos = draggedMarker.position;
 					
@@ -6971,7 +6667,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					}
 					
 					// Draw grid-based movement path with D&D 5e distance
-					drawMovementPath(ctx, markerDragOrigin, currentPos);
+					drawActiveTokenRoute(ctx, tokenDrag);
 				}
 				
 				// Draw active ruler
@@ -7193,6 +6889,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						ctx.stroke();
 					}
 				}
+				if (config.activeLayer === 'Background' && backgroundEditView === 'lights') dimLightEditor?.draw(ctx);
 			};
 
 			// Function to draw a hex highlight
@@ -7299,25 +6996,15 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				return (markerDef.pixelSize || 30) / 2;
 			};
 
-			/**
-			 * Snap a position to the correct grid cell center for a given creature size.
-			 * Tiny tokens (squares=0.5) snap to half-cell quadrants so 4 fit per tile.
-			 * All other sizes snap to full-cell boundaries.
-			 */
-			const snapTokenToGrid = (posX: number, posY: number, sizeSquares: number): { x: number; y: number } => {
-				const gsW = config.gridSizeW || config.gridSize || 70;
-				const gsH = config.gridSizeH || config.gridSize || 70;
-				const ox = config.gridOffsetX || 0;
-				const oy = config.gridOffsetY || 0;
-				// For tiny tokens the snap step is half a cell; for everything else it's full cell widths
-				const stepX = sizeSquares < 1 ? gsW * sizeSquares : gsW;
-				const stepY = sizeSquares < 1 ? gsH * sizeSquares : gsH;
-				const halfTokenW = (sizeSquares * gsW) / 2;
-				const halfTokenH = (sizeSquares * gsH) / 2;
-				const col = Math.round((posX - ox - halfTokenW) / stepX);
-				const row = Math.round((posY - oy - halfTokenH) / stepY);
-				return { x: ox + col * stepX + halfTokenW, y: oy + row * stepY + halfTokenH };
-			};
+			const movementGrid = () => ({
+				width: config.gridSizeW || config.gridSize || 70,
+				height: config.gridSizeH || config.gridSize || 70,
+				offsetX: config.gridOffsetX || 0,
+				offsetY: config.gridOffsetY || 0,
+			});
+
+			const snapTokenToGrid = (x: number, y: number, sizeSquares: number) =>
+				snapTokenPoint({ x, y }, tokenLattice(movementGrid(), sizeSquares));
 
 			// Image cache for marker token images
 			const markerImageCache: Map<string, HTMLImageElement> = new Map();
@@ -8395,209 +8082,152 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				return Math.max(gs, Math.round(pixelDist / gs) * gs);
 			};
 
-			/**
-			 * Compute grid-based movement path from pixelOrigin to pixelCurrent.
-			 * Returns cell coords traversed + total D&D distance + cumulative climb distance.
-			 * Uses optional 5/10/5/10 diagonal rule (Variant: Diagonals from DMG).
-			 */
-			const computeGridMovePath = (
-				originPx: { x: number; y: number },
-				currentPx: { x: number; y: number },
-			): { cells: { col: number; row: number; dist: number }[]; totalDist: number; climbDist: number } => {
-				const gsW = config.gridSizeW || config.gridSize || 70;
-				const gsH = config.gridSizeH || config.gridSize || 70;
-				const ox = config.gridOffsetX || 0;
-				const oy = config.gridOffsetY || 0;
-				const scaleVal = config.scale?.value || 5;
+			const measureTokenDrag = (drag: NonNullable<typeof tokenDrag>) => drag.route.measure(
+				movementGrid(), config.scale?.value || 5, drag.lattice, config.difficultTerrain, config.tileElevations,
+			);
 
-				// Convert pixel positions to grid coordinates
-				const startCol = Math.floor((originPx.x - ox) / gsW);
-				const startRow = Math.floor((originPx.y - oy) / gsH);
-				const endCol = Math.floor((currentPx.x - ox) / gsW);
-				const endRow = Math.floor((currentPx.y - oy) / gsH);
-
-				if (startCol === endCol && startRow === endRow) {
-					return { cells: [], totalDist: 0, climbDist: 0 };
-				}
-
-				// Track elevation along path for 3D distance
-				let prevElevation = config.tileElevations ? (config.tileElevations[`${startCol},${startRow}`] || 0) : 0;
-				let climbDist = 0;
-
-				// Bresenham-like line through grid cells
-				const cells: { col: number; row: number; dist: number }[] = [];
-				let c = startCol;
-				let r = startRow;
-				const dc = endCol - startCol;
-				const dr = endRow - startRow;
-				const absDc = Math.abs(dc);
-				const absDr = Math.abs(dr);
-				const stepC = dc > 0 ? 1 : -1;
-				const stepR = dr > 0 ? 1 : -1;
-
-				let totalDist = 0;
-				let diagCount = 0; // tracks diagonals for 5/10 alternation
-
-				if (absDc >= absDr) {
-					let err = absDc / 2;
-					for (let i = 0; i < absDc; i++) {
-						const prevC = c;
-						const prevR = r;
-						err -= absDr;
-						let movedDiag = false;
-						if (err < 0) {
-							r += stepR;
-							err += absDc;
-							movedDiag = true;
-						}
-						c += stepC;
-						{
-							let stepCost: number;
-							if (movedDiag) {
-								diagCount++;
-								stepCost = (diagCount % 2 === 1) ? scaleVal : scaleVal * 2;
-							} else {
-								stepCost = scaleVal;
-							}
-							// Double cost for difficult terrain (D&D 5e PHB)
-							if (config.difficultTerrain && config.difficultTerrain[`${c},${r}`]) {
-								stepCost *= 2;
-							}
-							totalDist += stepCost;
-						}
-						// Track elevation change
-						const cellElev = config.tileElevations ? (config.tileElevations[`${c},${r}`] || 0) : 0;
-						climbDist += Math.abs(cellElev - prevElevation);
-						prevElevation = cellElev;
-						cells.push({ col: c, row: r, dist: totalDist });
-					}
-				} else {
-					let err = absDr / 2;
-					for (let i = 0; i < absDr; i++) {
-						const prevC = c;
-						const prevR = r;
-						err -= absDc;
-						let movedDiag = false;
-						if (err < 0) {
-							c += stepC;
-							err += absDr;
-							movedDiag = true;
-						}
-						r += stepR;
-						{
-							let stepCost: number;
-							if (movedDiag) {
-								diagCount++;
-								stepCost = (diagCount % 2 === 1) ? scaleVal : scaleVal * 2;
-							} else {
-								stepCost = scaleVal;
-							}
-							// Double cost for difficult terrain (D&D 5e PHB)
-							if (config.difficultTerrain && config.difficultTerrain[`${c},${r}`]) {
-								stepCost *= 2;
-							}
-							totalDist += stepCost;
-						}
-						// Track elevation change
-						const cellElev = config.tileElevations ? (config.tileElevations[`${c},${r}`] || 0) : 0;
-						climbDist += Math.abs(cellElev - prevElevation);
-						prevElevation = cellElev;
-						cells.push({ col: c, row: r, dist: totalDist });
-					}
-				}
-
-				return { cells, totalDist, climbDist };
+			const drawActiveTokenRoute = (ctx: CanvasRenderingContext2D, drag: NonNullable<typeof tokenDrag>) => {
+				drawTokenDragRoute(ctx, measureTokenDrag(drag), movementGrid().height, config.scale?.value || 5, config.scale?.unit || 'feet');
 			};
 
-			/**
-			 * Draw movement path tile highlighting and distance label.
-			 * Used by both GM view and (via sync) player view.
-			 * Now includes elevation-aware 3D distance when tiles have elevation.
-			 */
-			const drawMovementPath = (
-				ctx: CanvasRenderingContext2D,
-				originPx: { x: number; y: number },
-				currentPx: { x: number; y: number },
-				pathData?: { cells: { col: number; row: number; dist: number }[]; totalDist: number; climbDist?: number },
-			) => {
-				const gsW = config.gridSizeW || config.gridSize || 70;
-				const gsH = config.gridSizeH || config.gridSize || 70;
-				const ox = config.gridOffsetX || 0;
-				const oy = config.gridOffsetY || 0;
-				const scaleUnit = config.scale?.unit || 'feet';
-				const scaleVal = config.scale?.value || 5;
+			const startTokenDrag = (index: number) => {
+				const preview = beginTokenDragPreview(config, index);
+				const marker = preview.marker;
+				const def = marker.markerId ? plugin.markerLibrary.getMarker(marker.markerId) : null;
+				const creatureSize = def && ['player', 'npc', 'creature'].includes(def.type)
+					? CREATURE_SIZE_SQUARES[getMarkerCreatureSize(marker, def)] || 1 : undefined;
+				const group = isTokenGroup(marker);
+				tokenDrag = {
+					preview, route: new TokenDragRoute(marker.position), creatureSize,
+					lattice: config.gridSize && (group || creatureSize !== undefined || marker.tunnelState)
+						? tokenLattice(movementGrid(), creatureSize ?? 1) : undefined,
+					startTunnelIndex: marker.tunnelState?.pathIndex,
+					startLateralOffset: marker.tunnelState?.lateralOffset,
+					digStart: marker.elevation?.isBurrowing && marker.elevation.leaveTunnel
+						? config.tunnels.find((tunnel: TunnelSegment) => tunnel.creatorMarkerId === marker.id && tunnel.active)?.path.slice()
+						: undefined,
+				};
+				draggingMarkerIndex = index;
+				_staticLayerDirty = true;
+				_requestDragRedraw();
+			};
 
-				const path = pathData || computeGridMovePath(originPx, currentPx);
-				if (path.cells.length === 0) return;
-
-				ctx.save();
-
-				// Highlight traversed cells
-				ctx.fillStyle = 'rgba(255, 255, 0, 0.15)';
-				ctx.strokeStyle = 'rgba(255, 255, 0, 0.35)';
-				ctx.lineWidth = 1.5;
-				for (const cell of path.cells) {
-					const cellX = cell.col * gsW + ox;
-					const cellY = cell.row * gsH + oy;
-					ctx.fillRect(cellX, cellY, gsW, gsH);
-					ctx.strokeRect(cellX + 0.5, cellY + 0.5, gsW - 1, gsH - 1);
+			const extendTunnelDrag = (drag: NonNullable<typeof tokenDrag>, tunnel: TunnelSegment, target: MapPoint, step: number) => {
+				const marker = drag.preview.marker;
+				const state = marker.tunnelState!;
+				const size = drag.creatureSize ?? 1;
+				const { width, height } = movementGrid();
+				const gridSize = (width + height) / 2;
+				const lattice = drag.lattice ?? tokenLattice(movementGrid(), size);
+				const maxLateral = computeMaxLateral(tunnel, size, gridSize);
+				const widthInPixels = getTunnelWidth(tunnel, gridSize);
+				const radius = getPlacedMarkerRadius(marker);
+				const clearance = widthInPixels / 2 - radius;
+				if (clearance < 0) return;
+				for (const sample of dragSamples(marker.position, target, step)) {
+					const index = nextTunnelDragIndex(tunnel.path, state.pathIndex, sample, widthInPixels / 2);
+					if (index === null) break;
+					const node = tunnel.path[index]!;
+					const center = snapTokenPoint(node, lattice);
+					const perpendicular = getPathPerpendicular(tunnel.path, index);
+					const offset = (sample.x - center.x) * perpendicular.x + (sample.y - center.y) * perpendicular.y;
+					const lateral = Math.max(-maxLateral, Math.min(maxLateral, Math.round(offset / gridSize) * gridSize));
+					const destination = { x: center.x + perpendicular.x * lateral, y: center.y + perpendicular.y * lateral };
+					const sectionStart = Math.max(0, Math.min(index, state.pathIndex) - 1);
+					const sectionEnd = Math.max(index, state.pathIndex) + 2;
+					const section = tunnel.path.slice(sectionStart, sectionEnd).map(point => snapTokenPoint(point, lattice));
+					const blocked = (from: MapPoint, to: MapPoint) => tunnelSweepBlocked(from, to, section, clearance, step / 2);
+					// The recorded tunnel already defines which diagonal steps are passable.
+					traceGridDrag(drag.route.current, destination, lattice, blocked, point => drag.route.visit(point), () => false);
+					if (!sameMapPoint(snapTokenPoint(drag.route.current, lattice), snapTokenPoint(destination, lattice))) break;
+					state.pathIndex = index;
+					state.lateralOffset = lateral;
+					if (node.elevation !== undefined) {
+						marker.elevation ??= {};
+						marker.elevation.depth = node.elevation;
+					}
 				}
+			};
 
-				// Dashed ruler line
-				ctx.strokeStyle = '#ffff00';
-				ctx.lineWidth = 3;
-				ctx.setLineDash([8, 4]);
-				ctx.beginPath();
-				ctx.moveTo(originPx.x, originPx.y);
-				ctx.lineTo(currentPx.x, currentPx.y);
-				ctx.stroke();
-				ctx.setLineDash([]);
-
-				// Calculate 3D distance including climb
-				const climbDist = path.climbDist || 0;
-				let displayDist: number;
-				if (climbDist > 0) {
-					// 3D Pythagorean: sqrt(horizontal² + vertical²), rounded to nearest grid unit
-					const raw3D = Math.sqrt(path.totalDist * path.totalDist + climbDist * climbDist);
-					displayDist = Math.max(scaleVal, Math.round(raw3D / scaleVal) * scaleVal);
-				} else {
-					displayDist = path.totalDist;
+			const previewDugTunnel = (drag: NonNullable<typeof tokenDrag>) => {
+				if (!drag.digStart) return;
+				const tunnel = config.tunnels.find((item: TunnelSegment) => item.creatorMarkerId === drag.preview.marker.id && item.active);
+				if (!tunnel) return;
+				const path = drag.digStart.slice();
+				for (const point of drag.route.points.slice(1)) {
+					const snapped = snapTokenToGrid(point.x, point.y, drag.creatureSize ?? 1);
+					const last = path[path.length - 1];
+					if (last && Math.hypot(snapped.x - last.x, snapped.y - last.y) < TUNNEL_MIN_PATH_SPACING) continue;
+					const next = { ...snapped, elevation: drag.preview.marker.elevation?.depth };
+					if (isZigZag(path, snapped.x, snapped.y)) path[path.length - 1] = next;
+					else path.push(next);
 				}
+				tunnel.path = path;
+				const grid = movementGrid();
+				tunnel.walls = generateTunnelWalls(path, getTunnelWidth(tunnel, (grid.width + grid.height) / 2));
+			};
 
-				// Distance label — big, near the current position
-				let labelText = `${displayDist} ${scaleUnit}`;
-				if (climbDist > 0) {
-					labelText += ` (↕${climbDist}ft)`;
+			const moveTokenDrag = (drag: NonNullable<typeof tokenDrag>, target: MapPoint) => {
+				const marker = drag.preview.marker;
+				const previous = marker.position;
+				const grid = movementGrid();
+				const step = Math.min(grid.width, grid.height) / 4;
+				const tunnel = marker.tunnelState && config.tunnels.find((item: TunnelSegment) => item.id === marker.tunnelState?.tunnelId);
+				if (tunnel?.path.length) extendTunnelDrag(drag, tunnel, target, step);
+				else {
+					const onSurface = marker.layer !== 'DM' && !marker.elevation?.isBurrowing;
+					const walls = onSurface && (drag.creatureSize !== undefined || markerMovementBlockedByWalls(marker))
+						? getMovementWallSegments() : [];
+					const radius = surfaceTokenCollisionRadius(grid, drag.creatureSize);
+					if (drag.lattice) traceSurfaceGridDrag(previous, target, drag.lattice, radius, walls, point => drag.route.visit(point));
+					else {
+						for (const point of dragSamples(previous, target, step)) {
+							if (tokenSweepBlocked(drag.route.current, point, radius, walls)) break;
+							drag.route.visit(point);
+						}
+					}
 				}
-				ctx.font = 'bold 22px sans-serif';
-				ctx.textAlign = 'center';
-				ctx.textBaseline = 'middle';
+				marker.position = { ...drag.route.current };
+				const dx = marker.position.x - previous.x;
+				const dy = marker.position.y - previous.y;
+				if (dx !== 0 || dy !== 0) {
+					for (const area of config.aoeEffects) {
+						if (!marker.id || area.anchorMarkerId !== marker.id) continue;
+						area.origin.x += dx;
+						area.origin.y += dy;
+						area.end.x += dx;
+						area.end.y += dy;
+					}
+					previewDugTunnel(drag);
+				}
+				_requestDragRedraw();
+			};
 
-				// Position label above current token position
-				const labelX = currentPx.x;
-				const labelY = currentPx.y - gsH * 0.8;
-
-				// Background pill
-				const metrics = ctx.measureText(labelText);
-				const pillPadX = 10;
-				const pillPadY = 5;
-				const pillW = metrics.width + pillPadX * 2;
-				const pillH = 24 + pillPadY * 2;
-				ctx.fillStyle = 'rgba(0, 0, 0, 0.75)';
-				ctx.beginPath();
-				ctx.roundRect(labelX - pillW / 2, labelY - pillH / 2, pillW, pillH, 8);
-				ctx.fill();
-
-				// Text outline
-				ctx.strokeStyle = '#000000';
-				ctx.lineWidth = 4;
-				ctx.strokeText(labelText, labelX, labelY);
-
-				// Text fill
-				ctx.fillStyle = '#ffff00';
-				ctx.fillText(labelText, labelX, labelY);
-
-				ctx.restore();
+			const finishTokenDrag = (commit: boolean, disposing = false) => {
+				const drag = tokenDrag;
+				if (!drag) return;
+				const marker = drag.preview.marker;
+				const changed = drag.route.points.length > 1
+					|| drag.startTunnelIndex !== marker.tunnelState?.pathIndex
+					|| (drag.startLateralOffset ?? 0) !== (marker.tunnelState?.lateralOffset ?? 0);
+				const save = commit && changed && config.markers[draggingMarkerIndex] === marker;
+				if (save) {
+					saveToHistory();
+					if (drag.creatureSize !== undefined && config.gridSize && !marker.tunnelState) applyTileElevation(marker);
+				}
+				drag.preview.finish(save);
+				tokenDrag = null;
+				draggingMarkerIndex = -1;
+				_autoPanPrimedForCurrentDrag = false;
+				_staticLayerDirty = true;
+				_cancelPendingAutoPan();
+				if (!disposing) {
+					viewport.style.cursor = 'default';
+					redrawAnnotations();
+				}
+				if (save) plugin.saveMapAnnotations(config, el);
+				_syncPlayerViewImmediate({ forceFullUpdate: true });
+				if (!disposing) _applyAutoPan(true);
 			};
 
 			/**
@@ -8981,12 +8611,13 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				if (config.markers) {
 					for (const marker of config.markers as any[]) {
 						for (const lightSourceMarker of expandTokenGroupForCollapsedVision(marker)) {
-							if (lightSourceMarker.light && lightSourceMarker.light.bright !== undefined && !lightSourceMarker.tunnelState) {
+							const light = activeTokenLight(lightSourceMarker);
+							if (light && !lightSourceMarker.tunnelState) {
 								previewLights.push({
 									x: lightSourceMarker.position.x, y: lightSourceMarker.position.y,
-									bright: lightSourceMarker.light.bright, dim: lightSourceMarker.light.dim,
-									type: lightSourceMarker.light.type || '', customColor: lightSourceMarker.light.customColor,
-									name: lightSourceMarker.light.name || 'Token Light',
+									bright: light.bright, dim: light.dim,
+									type: light.type, customColor: light.customColor,
+									name: light.name || 'Token Light',
 									elevation: (lightSourceMarker.elevation?.height || 0) - (lightSourceMarker.elevation?.depth || 0),
 								});
 							}
@@ -9018,6 +8649,17 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				if (!fogCtx) { _canvasPool.release(fogCanvas); return; }
 				fogCtx.fillStyle = '#000000';
 				fogCtx.fillRect(0, 0, w, h);
+
+				if (config.dimLightZones.some((zone: DimLightZone) => zone.active)) {
+					const zoneMask = _canvasPool.acquire(w, h);
+					drawDimLightZoneMask(zoneMask.getContext('2d')!, config.dimLightZones);
+					fogCtx.save();
+					fogCtx.globalCompositeOperation = 'destination-out';
+					fogCtx.globalAlpha = 1 - DIM_LIGHT_OPACITY;
+					fogCtx.drawImage(zoneMask, 0, 0);
+					fogCtx.restore();
+					_canvasPool.release(zoneMask);
+				}
 
 				// --- Phase 2: Light colour overlay canvas ---
 				const colorCanvas = _canvasPool.acquire(w, h);
@@ -9449,6 +9091,9 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			// Tool switching function
 			let quickPlacement: { markerId: string; layer: 'DM' | 'Player'; claim: () => boolean; finish: () => void } | undefined;
 			const setActiveTool = (tool: typeof activeTool) => {
+				if (tool !== 'dim-light-zone') dimLightEditor?.cancel();
+				finishTokenDrag(false);
+				cameraControls?.endDrag();
 				const previousPlacement = quickPlacement;
 				quickPlacement = undefined;
 				previousPlacement?.finish();
@@ -9461,7 +9106,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				// Auto-switch background edit view when picking a background tool
 				const bgToolViewMap: Record<string, BackgroundEditView> = {
 					'walls': 'walls', 'magic-wand': 'walls',
-					'lights': 'lights', 'walllight-draw': 'lights', 'fog': 'fog',
+					'lights': 'lights', 'dim-light-zone': 'lights', 'walllight-draw': 'lights', 'fog': 'fog',
 					'elevation-paint': 'elevation',
 					'difficult-terrain': 'difficult-terrain',
 					'env-asset': 'env-assets',
@@ -9607,24 +9252,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					aoeBtn.addClass('active');
 					viewport.style.cursor = 'crosshair';
         } else if (tool === 'player-view') {
-          // Block View Mode when this map is projected in Battle Mode
-          const _pvMapId = config.mapId || resourcePath;
-          const _pvProj = plugin.projectionManager?.getProjectionForMap(_pvMapId);
-          if (_pvProj && _pvProj.state.mode === 'battle') {
-            new Notice('View Mode is disabled during Battle Mode projection');
-            return;
-          }
-          viewport.style.cursor = 'crosshair';
-          viewport.focus(); // Focus viewport so keyboard events work
-          new Notice('Player View Mode: Drag to position, Q/E or [/] to rotate 90°', 4000);
-        } else if (tool === 'eraser') {
-					eraserBtn.addClass('active');
-					viewport.style.cursor = 'crosshair';
-					eraserCursorPos = null;
-					new Notice('Eraser: Click or drag to erase annotations', 3000);
-        } else if (tool === 'fog') {
-					fogBtn.addClass('active');
-					viewport.style.cursor = 'crosshair';
+					viewport.style.cursor = 'move';
+					new Notice('Drag inside the player frame, or use Q/E to rotate it. Escape exits this tool.', 4000);
 				} else if (tool === 'walls') {
 					wallsBtn.addClass('active');
 					viewport.style.cursor = 'crosshair';
@@ -9641,6 +9270,9 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					viewport.style.cursor = 'crosshair';
 					viewport.focus();
 					new Notice('Lights Mode: Click to place light source, use picker to select type', 4000);
+				} else if (tool === 'dim-light-zone') {
+					lightsBtn.addClass('active');
+					viewport.style.cursor = 'crosshair';
 				} else if (tool === 'walllight-draw') {
 					lightsBtn.addClass('active');
 					viewport.style.cursor = 'crosshair';
@@ -9903,8 +9535,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						gridCanvas.style.width = `${img.width}px`;
 						gridCanvas.style.height = `${img.height}px`;
 					}
+					cameraControls?.scheduleFrame();
 				});
 				resizeObserver.observe(img);
+				cameraControls?.scheduleFrame();
 			};
 			// Attach the handler to the appropriate event
 			if (config.isVideo) {
@@ -9917,6 +9551,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 
 			// Mouse wheel zoom (always active)
 			viewport.addEventListener('wheel', (e: WheelEvent) => {
+				if (pvDropdown.contains(e.target as Node)) return;
 				e.preventDefault();
 				
 				const rect = viewport.getBoundingClientRect();
@@ -9942,13 +9577,54 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 
       // Helper: get axis-aligned bounding box size of a rotated rect (image-space)
       // Used to compute scale that fits the rotated rectangle into the player viewport
+			const isLightsView = () => config.activeLayer === 'Background' && backgroundEditView === 'lights';
+
+			dimLightEditor = new DimLightZoneEditor(
+				plugin.app, () => config.dimLightZones,
+				() => ({ width: img.naturalWidth || config.dimensions?.width, height: img.naturalHeight || config.dimensions?.height }),
+				() => Math.max(7, 9 / scale), redrawAnnotations,
+				async (change, original) => {
+					try {
+						const before: DimLightZone[] = config.dimLightZones;
+						if (original && JSON.stringify(before.find(zone => zone.id === original.id)) !== JSON.stringify(original)) {
+							throw new Error("This dim-light zone changed. Open it again to edit the current version.");
+						}
+						const after = changeDimLightZones(before, change, { width: img.naturalWidth, height: img.naturalHeight });
+						await replaceMapDimLightZones(plugin, config.mapId, before, after);
+						return true;
+					} catch (error) {
+						new Notice(error instanceof Error ? error.message : String(error));
+						return false;
+					}
+				},
+			);
+			const findMapLight = (point: MapPoint): number => {
+				for (let index = config.lightSources.length - 1; index >= 0; index--) {
+					const light = config.lightSources[index];
+					const distance = light.type === 'walllight' && light.start && light.end
+						? distanceToLineSegment(point.x, point.y, light.start.x, light.start.y, light.end.x, light.end.y)
+						: Math.hypot(light.x - point.x, light.y - point.y);
+					if (distance <= 15) return index;
+				}
+				return -1;
+			};
+
+			const toggleMapLight = (light: { active?: boolean; name?: string }) => {
+				saveToHistory();
+				light.active = light.active === false;
+				updateFlickerAnimation();
+				redrawAnnotations();
+				plugin.saveMapAnnotations(config, el);
+				new Notice(light.active ? `${light.name || 'Light'} lit` : `${light.name || 'Light'} extinguished`);
+			};
+
 			// Tool-aware mouse handlers
 			viewport.addEventListener('mousedown', (e: MouseEvent) => {
 				// Ensure viewport has focus so keyboard shortcuts work
 				viewport.focus();
 				// Ignore clicks on UI panels (toolbar, layer menu, player view button, controls)
 				const target = e.target as Node;
-				if (toolbarWrapper.contains(target) || playerViewBtn.contains(target) || controls.contains(target)) {
+				if (toolbarWrapper.contains(target) || playerViewBtn.contains(target) || pvDropdown.contains(target) || controls.contains(target)) {
 					return;
 				}
 				
@@ -10024,6 +9700,27 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					return;
 				}
 				
+				if (isLightsView() && activeTool === 'dim-light-zone') {
+					dimLightEditor?.mouseDown(mapPos, true);
+					e.preventDefault();
+					return;
+				}
+
+				if (isLightsView() && activeTool !== 'player-view' && activeTool !== 'walllight-draw') {
+					const lightIndex = findMapLight(mapPos);
+					if (lightIndex >= 0) {
+						toggleMapLight(config.lightSources[lightIndex]);
+						e.preventDefault();
+						return;
+					}
+				}
+
+				if (isLightsView() && (activeTool === 'pan' || activeTool === 'select' || activeTool === 'lights')
+					&& dimLightEditor?.mouseDown(mapPos, false)) {
+					e.preventDefault();
+					return;
+				}
+
 				if (activeTool === 'pan') {
 					isDragging = true;
 					startX = e.clientX - translateX;
@@ -10066,12 +9763,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						const dist = Math.sqrt(Math.pow(m.position.x - mapPos.x, 2) + Math.pow(m.position.y - mapPos.y, 2));
 						if (dist <= r) {
 							_cancelPendingAutoPan();
-							saveToHistory();
-							draggingMarkerIndex = i;
+							startTokenDrag(i);
 							_autoPanPrimedForCurrentDrag = false;
 							dragOffsetX = m.position.x - mapPos.x;
 							dragOffsetY = m.position.y - mapPos.y;
-							markerDragOrigin = { x: m.position.x, y: m.position.y };
 							viewport.style.cursor = 'grabbing';
 							selectedElementForDuplication = { type: 'marker', index: i };
 							foundMarker = true;
@@ -11057,130 +10752,17 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						// Encounter battlemap creation is now handled via button in the travel log
 					});
 				}
-        else if (activeTool === 'player-view') {
-          // Check if clicking inside existing rect to move it (accounting for rotation)
-          const existingRect = (plugin as any)._gmViewRect || (viewport as any)._gmViewRect;
-          isMovingGmRect = false;
-          if (existingRect && existingRect.w && existingRect.h) {
-            // Transform click point to rect's local coordinate system
-            const rotation = existingRect.rotation || 0;
-            const centerX = existingRect.x + existingRect.w / 2;
-            const centerY = existingRect.y + existingRect.h / 2;
-
-            // Translate click to be relative to center
-            const relX = mapPos.x - centerX;
-            const relY = mapPos.y - centerY;
-
-            // Rotate click point by negative rotation to get local coords
-            const rad = (-rotation * Math.PI) / 180;
-            const cos = Math.cos(rad);
-            const sin = Math.sin(rad);
-            const localX = relX * cos - relY * sin;
-            const localY = relX * sin + relY * cos;
-
-            // Check if local coords are inside rect bounds
-            if (Math.abs(localX) <= existingRect.w / 2 && Math.abs(localY) <= existingRect.h / 2) {
-              // Move existing rect - store offset in WORLD space (center-based)
-              isMovingGmRect = true;
-              // Keep gmDragCurrent for consistency
-              gmDragCurrent = { x: mapPos.x, y: mapPos.y };
-              isDraggingGmRect = true;
-              viewport.style.cursor = 'grabbing';
-              // Store world-space offset from mouse to rect center so movement is rotation-independent
-              const centerX = existingRect.x + existingRect.w / 2;
-              const centerY = existingRect.y + existingRect.h / 2;
-              (plugin as any)._gmRectDragOffsetWorld = { x: mapPos.x - centerX, y: mapPos.y - centerY };
-            }
-          }
-
-          if (!isMovingGmRect) {
-            // Start GM view-rect drag (create new rect)
-            gmDragStart = { x: mapPos.x, y: mapPos.y };
-            gmDragCurrent = { x: mapPos.x, y: mapPos.y };
-            isDraggingGmRect = true;
-            viewport.style.cursor = 'grabbing';
-            // Reset any stored drag offsets
-            (plugin as any)._gmRectDragOffset = null;
-            (plugin as any)._gmRectDragOffsetWorld = null;
-
-            // Calculate rect size and position as an unrotated footprint + rotation
-            let rectW = Math.round(img.naturalWidth * 0.3);
-            let rectH = Math.round(img.naturalHeight * 0.3);
-            let currentRotation = 0;
-            let targetScale = 1.0; // Default scale, may be updated by calibration
-            // Center the rect where the user clicked
-            const centerX = mapPos.x;
-            const centerY = mapPos.y;
-            try {
-              if ((plugin as any)._playerMapViews && (plugin as any)._playerMapViews.size > 0) {
-                const firstView = Array.from((plugin as any)._playerMapViews)[0] as any;
-                if (firstView && firstView.mapContainer) {
-                  const viewRect = firstView.mapContainer.getBoundingClientRect();
-                  
-                  // Use calibrated scale if available, otherwise use a reasonable default
-                  const cal = plugin.settings?.tabletopCalibration;
-                  
-                  if (cal && cal.pixelsPerMm && config.gridSize > 0) {
-                    // Calculate scale that makes grid match calibrated miniature size
-                    const miniBaseMm = cal.miniBaseMm || 25;
-                    const _gsAvgCal = ((config.gridSizeW || config.gridSize || 70) + (config.gridSizeH || config.gridSize || 70)) / 2;
-                    targetScale = (cal.pixelsPerMm * miniBaseMm) / _gsAvgCal;
-                  } else {
-                  }
-                  
-                  // Rectangle dimensions: viewport size divided by target scale
-                  // This ensures the rectangle fits exactly what the player will see
-                  rectW = Math.max(100, Math.round(viewRect.width / targetScale));
-                  rectH = Math.max(100, Math.round(viewRect.height / targetScale));
-                  currentRotation = 0; // Always start at 0°, GM can rotate with Q/E keys
-                  
-                }
-              }
-            } catch (e) { console.error('[GM] rect size calculation error', e); }
-
-            const rect = {
-              x: Math.round(centerX - rectW / 2),
-              y: Math.round(centerY - rectH / 2),
-              w: rectW,
-              h: rectH,
-              rotation: currentRotation,
-              targetScale: targetScale  // Store the calibrated scale for consistent zoom across rotations
-            };
-            try { (viewport as any)._gmViewRect = rect; } catch (e) { }
-            try { (plugin as any)._gmViewRect = rect; } catch (e) { }
-            redrawAnnotations();
-
-            // Broadcast to player views (center-based approach)
-            try {
-              if ((plugin as any)._playerMapViews) {
-                const mapId = config.mapId || resourcePath;
-                (plugin as any)._playerMapViews.forEach((pv: any) => {
-                  if ((pv as any).mapId !== mapId) return; // Only update views for this map
-                  try {
-                    // Use stored targetScale from rectangle (calibrated scale that should remain constant)
-                    try {
-                      const desiredScale = (rect as any).targetScale || 1.0;
-                      if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(desiredScale as number);
-                      else (pv as any).tabletopScale = desiredScale;
-                    } catch (e) { console.error('[GM] scale set error', e); }
-
-                    // Send rectangle center to player view (center-based approach)
-                    const centerX = rect.x + rect.w / 2;
-                    const centerY = rect.y + rect.h / 2;
-                    if (typeof pv.setTabletopRotation === 'function') pv.setTabletopRotation(rect.rotation);
-                    if (typeof pv.setTabletopPanFromImageCoords === 'function') pv.setTabletopPanFromImageCoords(centerX, centerY);
-                  } catch (e) { }
-                });
-              }
-            } catch (e) { }
-          }
-        }
+				else if (activeTool === 'player-view') {
+					cameraControls?.startDrag(mapPos);
+				}
 
 				e.preventDefault();
 			});
 
 			viewport.addEventListener('mousemove', (e: MouseEvent) => {
 				const mapPos = screenToMap(e.clientX, e.clientY);
+				if (isLightsView() && !isTemporaryPan && dimLightEditor?.mouseMove(mapPos)) return;
+
 				
 				// Handle temporary pan from middle mouse button
 				if (isTemporaryPan && isDragging) {
@@ -11209,167 +10791,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					// Lightweight: reuse canvas, just clear + redraw lines
 					redrawGridOverlays();
 					redrawAnnotations();
-				} else if (activeTool === 'select' && draggingMarkerIndex >= 0) {
-					// Dragging a marker
-					const draggedMarker = config.markers[draggingMarkerIndex];
-					const prevX = draggedMarker.position.x;
-					const prevY = draggedMarker.position.y;
-					
-					// Check if marker is in a tunnel (traversing)
-					if (draggedMarker.tunnelState && config.tunnels) {
-						const tunnel = config.tunnels.find((t: any) => t.id === draggedMarker.tunnelState.tunnelId);
-						if (tunnel && tunnel.path && tunnel.path.length > 0) {
-							// Constrain movement to tunnel path
-							// Find closest point on the tunnel path to the desired position
-							const desiredPos = {
-								x: mapPos.x + dragOffsetX,
-								y: mapPos.y + dragOffsetY
-							};
-							
-							let closestIndex = draggedMarker.tunnelState.pathIndex;
-							let closestDistance = Infinity;
-							
-							// Search entire tunnel path since grid-snapped points may be far apart
-							const startIdx = 0;
-							const endIdx = tunnel.path.length - 1;
-							
-							for (let i = startIdx; i <= endIdx; i++) {
-								const pathPoint = tunnel.path[i];
-								const dx = desiredPos.x - pathPoint.x;
-								const dy = desiredPos.y - pathPoint.y;
-								const dist = Math.sqrt(dx * dx + dy * dy);
-								
-								if (dist < closestDistance) {
-									closestDistance = dist;
-									closestIndex = i;
-								}
-							}
-							
-							// Update pathIndex and snap position to the nearest grid-cell
-							// centre along the tunnel path so tunnel movement is grid-aligned.
-							draggedMarker.tunnelState.pathIndex = closestIndex;
-							const _tpRaw = tunnel.path[closestIndex];
-							const _tMarkerDef = draggedMarker.markerId
-								? plugin.markerLibrary.getMarker(draggedMarker.markerId) : null;
-							const _tSizeSq = _tMarkerDef
-								? (CREATURE_SIZE_SQUARES[getMarkerCreatureSize(draggedMarker, _tMarkerDef)] || 1) : 1;
-							const _tSnapped = snapTokenToGrid(_tpRaw.x, _tpRaw.y, _tSizeSq);
-
-							// ── Lateral freedom for smaller creatures in wider tunnels ──
-							const gs = ((config.gridSizeW || config.gridSize || 70) + (config.gridSizeH || config.gridSize || 70)) / 2;
-							const maxLat = computeMaxLateral(tunnel, _tSizeSq, gs);
-							if (maxLat > 0) {
-								const perp = getPathPerpendicular(tunnel.path, closestIndex);
-								// Project desired offset from centre-line onto perpendicular
-								const offX = desiredPos.x - _tSnapped.x;
-								const offY = desiredPos.y - _tSnapped.y;
-								let latRaw = offX * perp.x + offY * perp.y;
-								// Snap lateral offset to grid increments so movement stays grid-aligned
-								latRaw = Math.round(latRaw / gs) * gs;
-								// Clamp to available room
-								latRaw = Math.max(-maxLat, Math.min(maxLat, latRaw));
-								draggedMarker.tunnelState.lateralOffset = latRaw;
-								// Compute final position and re-snap to grid
-								const candidate = snapTokenToGrid(
-									_tSnapped.x + perp.x * latRaw,
-									_tSnapped.y + perp.y * latRaw,
-									_tSizeSq,
-								);
-								draggedMarker.position = { x: candidate.x, y: candidate.y };
-							} else {
-								draggedMarker.tunnelState.lateralOffset = 0;
-								draggedMarker.position = { x: _tSnapped.x, y: _tSnapped.y };
-							}
-
-							// Update elevation to match tunnel path at this point
-							const pathElevation = _tpRaw.elevation;
-							if (pathElevation !== undefined) {
-								if (!draggedMarker.elevation) draggedMarker.elevation = {};
-								draggedMarker.elevation.depth = pathElevation;
-							}
-						} else {
-							// Tunnel not found, allow free movement
-							const desiredPosition = {
-								x: mapPos.x + dragOffsetX,
-								y: mapPos.y + dragOffsetY
-							};
-							if (!markerMovementBlockedByWalls(draggedMarker) || !tokenMoveBlocked(draggedMarker.position, desiredPosition)) {
-								draggedMarker.position = desiredPosition;
-							}
-						}
-					} else {
-						// Normal free movement
-						const desiredPosition = {
-							x: mapPos.x + dragOffsetX,
-							y: mapPos.y + dragOffsetY
-						};
-						if (!markerMovementBlockedByWalls(draggedMarker) || !tokenMoveBlocked(draggedMarker.position, desiredPosition)) {
-							draggedMarker.position = desiredPosition;
-						}
-					}
-					
-					// Track tunnel path if marker is actively burrowing (creating a tunnel)
-					if (draggedMarker.elevation?.isBurrowing && draggedMarker.elevation?.leaveTunnel && config.tunnels) {
-						const activeTunnel = config.tunnels.find((t: any) => 
-							t.creatorMarkerId === draggedMarker.id && t.active
-						);
-						if (activeTunnel && activeTunnel.path.length > 0) {
-							// Snap path points to grid tile centers (every tile the token walks on)
-							const markerDef = draggedMarker.markerId ? plugin.markerLibrary.getMarker(draggedMarker.markerId) : null;
-							const sizeInSquares = markerDef ? (CREATURE_SIZE_SQUARES[getMarkerCreatureSize(draggedMarker, markerDef)] || 1) : 1;
-							const snapped = snapTokenToGrid(draggedMarker.position.x, draggedMarker.position.y, sizeInSquares);
-							const snappedX = snapped.x;
-							const snappedY = snapped.y;
-							
-							const lastPoint = activeTunnel.path[activeTunnel.path.length - 1];
-							
-							// Only add if we moved to a different grid cell and meet min spacing
-							const ptDx = snappedX - lastPoint.x;
-							const ptDy = snappedY - lastPoint.y;
-							const ptDist = Math.sqrt(ptDx * ptDx + ptDy * ptDy);
-							if ((snappedX !== lastPoint.x || snappedY !== lastPoint.y) && ptDist >= TUNNEL_MIN_PATH_SPACING) {
-								let shouldAdd = true;
-								
-								// Check for zig-zag (direction reversal)
-								if (isZigZag(activeTunnel.path, snappedX, snappedY)) {
-									// Moving backwards - update last point instead
-									lastPoint.x = snappedX;
-									lastPoint.y = snappedY;
-									lastPoint.elevation = draggedMarker.elevation?.depth;
-									shouldAdd = false;
-								}
-							
-								if (shouldAdd) {
-									activeTunnel.path.push({ 
-										x: snappedX, 
-										y: snappedY,
-										elevation: draggedMarker.elevation?.depth
-									});
-								}
-							
-								// Regenerate tunnel walls after path update
-								if (activeTunnel.path.length >= 2) {
-									const tunnelWidth = getTunnelWidth(activeTunnel, ((config.gridSizeW || config.gridSize || 70) + (config.gridSizeH || config.gridSize || 70)) / 2);
-									activeTunnel.walls = generateTunnelWalls(activeTunnel.path, tunnelWidth);
-								}
-							}
-						}
-					}
-				
-				// Move anchored AoE effects with the marker
-				const dxAoe = draggedMarker.position.x - prevX;
-				const dyAoe = draggedMarker.position.y - prevY;
-				if (dxAoe !== 0 || dyAoe !== 0) {
-					config.aoeEffects.forEach((aoe: any) => {
-						if (aoe.anchorMarkerId === draggedMarker.id) {
-							aoe.origin.x += dxAoe;
-							aoe.origin.y += dyAoe;
-							aoe.end.x += dxAoe;
-							aoe.end.y += dyAoe;
-						}
-					});
-				}
-				_requestDragRedraw();
+				} else if (activeTool === 'select' && tokenDrag) {
+					if (config.markers[draggingMarkerIndex] === tokenDrag.preview.marker) {
+						moveTokenDrag(tokenDrag, { x: mapPos.x + dragOffsetX, y: mapPos.y + dragOffsetY });
+					} else finishTokenDrag(false);
 				} else if (activeTool === 'select' && draggingLightIndex >= 0) {
 					// Dragging a light
 					const draggedLight = config.lightSources[draggingLightIndex];
@@ -11696,67 +11121,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						redrawAnnotations();
 						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
 					}
-        } else if (activeTool === 'player-view' && isDraggingGmRect && gmDragStart) {
-          // Update GM view rect as mouse moves
-          gmDragCurrent = { x: mapPos.x, y: mapPos.y };
-          const existingRect = (plugin as any)._gmViewRect || (viewport as any)._gmViewRect;
-          let rect: any;
-          
-          // Check if we're moving an existing rect or creating a new one
-          if (isMovingGmRect && existingRect) {
-            // Moving existing rect: use WORLD-space offset so movement does not depend on rect rotation
-            const off = (plugin as any)._gmRectDragOffsetWorld || { x: 0, y: 0 };
-            // Rect center follows mouse minus stored world offset
-            const centerX = mapPos.x - off.x;
-            const centerY = mapPos.y - off.y;
-            rect = {
-              x: centerX - existingRect.w / 2,
-              y: centerY - existingRect.h / 2,
-              w: existingRect.w,
-              h: existingRect.h,
-              rotation: existingRect.rotation || 0,
-              targetScale: existingRect.targetScale // Preserve calibrated scale during drag
-            };
-          } else {
-            // Creating new rect by dragging corners
-            const x1 = Math.min(gmDragStart.x, gmDragCurrent.x);
-            const y1 = Math.min(gmDragStart.y, gmDragCurrent.y);
-            const x2 = Math.max(gmDragStart.x, gmDragCurrent.x);
-            const y2 = Math.max(gmDragStart.y, gmDragCurrent.y);
-            rect = {
-              x: Math.round(x1),
-              y: Math.round(y1),
-              w: Math.max(1, Math.round(x2 - x1)),
-              h: Math.max(1, Math.round(y2 - y1)),
-              rotation: existingRect?.rotation || 0
-            };
-          }
-          
-          try { (viewport as any)._gmViewRect = rect; } catch (e) { }
-          try { (plugin as any)._gmViewRect = rect; } catch (e) { }
-          redrawAnnotations();
-          // Broadcast to player views (center-based approach)
-          try {
-            if ((plugin as any)._playerMapViews) {
-              const mapId = config.mapId || resourcePath;
-              (plugin as any)._playerMapViews.forEach((pv: any) => {
-                if ((pv as any).mapId !== mapId) return; // Only update views for this map
-                try {
-                  // Use stored targetScale from rectangle (remains constant during drag)
-                  try {
-                    const desiredScale = (rect as any).targetScale || 1.0;
-                    if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(desiredScale as number);
-                    else (pv as any).tabletopScale = desiredScale;
-                  } catch (e) { }
-
-                  // Send rectangle center to player view
-                  const centerX = rect.x + rect.w / 2;
-                  const centerY = rect.y + rect.h / 2;
-                  try { if (typeof pv.setTabletopPanFromImageCoords === 'function') pv.setTabletopPanFromImageCoords(centerX, centerY); } catch (e) { }
-                } catch (e) { }
-              });
-            }
-          } catch (e) { }
+				} else if (activeTool === 'player-view') {
+					cameraControls?.moveDrag(mapPos);
 				}
 			});
 
@@ -11764,7 +11130,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 		viewport.addEventListener('dblclick', (e: MouseEvent) => {
 			// Ignore double-clicks on UI panels
 			const target = e.target as Node;
-			if (toolbarWrapper.contains(target) || playerViewBtn.contains(target) || controls.contains(target)) {
+			if (toolbarWrapper.contains(target) || playerViewBtn.contains(target) || pvDropdown.contains(target) || controls.contains(target)) {
 				return;
 			}
 			if (activeTool === 'fog' && selectedFogShape === 'polygon' && fogPolygonPoints.length >= 3) {
@@ -11810,6 +11176,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			});
 
 			viewport.addEventListener('mouseup', (e: MouseEvent) => {
+				if (e.button === 0 && dimLightEditor?.mouseUp()) return;
+				if (tokenDrag && e.button !== 0 && !isTemporaryPan) return;
 				// Handle middle mouse button release - restore previous tool
 				if (e.button === 1 && isTemporaryPan) {
 					isDragging = false;
@@ -11934,86 +11302,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					textAnnotTransformStart = null;
 					textAnnotRotateStart = 0;
 					viewport.style.cursor = 'default';
-				} else if (activeTool === 'select' && draggingMarkerIndex >= 0) {
-					// Drop marker: snap creature types to grid
-					const m = config.markers[draggingMarkerIndex];
-					const mDef = m.markerId ? plugin.markerLibrary.getMarker(m.markerId) : null;
-
-					if (isTokenGroup(m) && config.gridSize) {
-						const snapped = snapPointForGroupRelease(m.position.x, m.position.y);
-						if (!tokenMoveBlocked(m.position, snapped)) {
-							m.position.x = snapped.x;
-							m.position.y = snapped.y;
-						}
-					}
-					
-					// First snap the token to grid (if applicable)
-					if (mDef && ['player', 'npc', 'creature'].includes(mDef.type) && config.gridSize) {
-						const squares = CREATURE_SIZE_SQUARES[getMarkerCreatureSize(m, mDef)] || 1;
-						const snapped = snapTokenToGrid(m.position.x, m.position.y, squares);
-						const snapAllowed = !markerMovementBlockedByWalls(m) || !tokenMoveBlocked(m.position, snapped);
-						const snapDx = snapAllowed ? snapped.x - m.position.x : 0;
-						const snapDy = snapAllowed ? snapped.y - m.position.y : 0;
-						if (snapAllowed) {
-							m.position.x = snapped.x;
-							m.position.y = snapped.y;
-						}
-						
-						// Update anchored AoE effects with snap delta
-						if (snapDx !== 0 || snapDy !== 0) {
-							config.aoeEffects.forEach((aoe: any) => {
-								if (aoe.anchorMarkerId === m.id) {
-									aoe.origin.x += snapDx;
-									aoe.origin.y += snapDy;
-									aoe.end.x += snapDx;
-									aoe.end.y += snapDy;
-								}
-							});
-						}
-						
-						// Auto-apply tile ground elevation after snap
-						applyTileElevation(m);
-					}
-					
-					// THEN finalize tunnel path AFTER token is snapped
-					if (m.elevation?.isBurrowing && m.elevation?.leaveTunnel && config.tunnels) {
-						const activeTunnel = config.tunnels.find((t: any) => 
-							t.creatorMarkerId === m.id && t.active
-						);
-						if (activeTunnel && activeTunnel.path.length > 0) {
-							// Snap final position to grid tile center (same logic as during movement)
-							const sizeInSquares = mDef ? (CREATURE_SIZE_SQUARES[getMarkerCreatureSize(m, mDef)] || 1) : 1;
-							const snapped = snapTokenToGrid(m.position.x, m.position.y, sizeInSquares);
-							const snappedX = snapped.x;
-							const snappedY = snapped.y;
-							
-							const lastPoint = activeTunnel.path[activeTunnel.path.length - 1];
-							
-							// Check if adding this point would create a zig-zag (direction reversal)
-							if (snappedX !== lastPoint.x || snappedY !== lastPoint.y) {
-								if (isZigZag(activeTunnel.path, snappedX, snappedY)) {
-									// Update last point instead of adding
-									lastPoint.x = snappedX;
-									lastPoint.y = snappedY;
-									lastPoint.elevation = m.elevation?.depth;
-								} else {
-									activeTunnel.path.push({ x: snappedX, y: snappedY, elevation: m.elevation?.depth });
-								}
-							}
-						}
-					}
-					draggingMarkerIndex = -1;
-					markerDragOrigin = null;
-					_autoPanPrimedForCurrentDrag = false;
-					_staticLayerDirty = true; // invalidate drag cache for next drag
-					viewport.style.cursor = 'default';
-					redrawAnnotations();
-					plugin.saveMapAnnotations(config, el);
-					// Sync to player views (includes tunnel path updates)
-					if ((viewport as any)._syncPlayerView) {
-						(viewport as any)._syncPlayerView();
-					}
-					_applyAutoPan(true);
+				} else if (activeTool === 'select' && tokenDrag) {
+					finishTokenDrag(true);
 				} else if (activeTool === 'select' && draggingLightIndex >= 0) {
 					// Drop light: save position
 					draggingLightIndex = -1;
@@ -12186,33 +11476,8 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					// Final authoritative redraw + save
 					redrawGridOverlays();
 					plugin.saveMapAnnotations(config, el);
-        } else if (activeTool === 'player-view' && isDraggingGmRect) {
-          // Finish GM rect drag
-          isDraggingGmRect = false;
-          isMovingGmRect = false;
-          viewport.style.cursor = 'crosshair';
-          // Ensure rect exists on plugin + viewport
-          const rect = (viewport as any)._gmViewRect || (plugin as any)._gmViewRect || null;
-          if (rect) {
-            try { (plugin as any)._gmViewRect = rect; } catch (e) { }
-            try { (viewport as any)._gmViewRect = rect; } catch (e) { }
-            // Broadcast to player views (center-based approach)
-            try {
-              if ((plugin as any)._playerMapViews) {
-                const mapId = config.mapId || resourcePath;
-                (plugin as any)._playerMapViews.forEach((pv: any) => {
-                  if ((pv as any).mapId !== mapId) return; // Only update views for this map
-                  try {
-                    // Send rectangle center to player view (center-based approach)
-                    const centerX = rect.x + rect.w / 2;
-                    const centerY = rect.y + rect.h / 2;
-                    if (typeof pv.setTabletopRotation === 'function') pv.setTabletopRotation(rect.rotation);
-                    if (typeof pv.setTabletopPanFromImageCoords === 'function') pv.setTabletopPanFromImageCoords(centerX, centerY);
-                  } catch (e) { }
-                });
-              }
-            } catch (e) { }
-          }
+				} else if (activeTool === 'player-view') {
+					cameraControls?.endDrag();
 				} else if (activeTool === 'draw' && isDrawing) {
 					isDrawing = false;
 					if (currentPath.length > 2) {
@@ -12267,22 +11532,14 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			});
 
 			viewport.addEventListener('mouseleave', () => {
+				cameraControls?.endDrag();
+				dimLightEditor?.cancel(true);
 				if (activeTool === 'pan' && isDragging) {
 					isDragging = false;
 					viewport.style.cursor = 'grab';
 					redrawAnnotations();
-				} else if (activeTool === 'select' && draggingMarkerIndex >= 0) {
-					draggingMarkerIndex = -1;
-					markerDragOrigin = null;
-					_autoPanPrimedForCurrentDrag = false;
-					_staticLayerDirty = true; // invalidate drag cache
-					viewport.style.cursor = 'default';
-					redrawAnnotations();
-					plugin.saveMapAnnotations(config, el);
-					if ((viewport as any)._syncPlayerView) {
-						(viewport as any)._syncPlayerView();
-					}
-					_applyAutoPan(true);
+				} else if (activeTool === 'select' && tokenDrag) {
+					finishTokenDrag(false);
 				} else if (activeTool === 'select' && draggingLightIndex >= 0) {
 					draggingLightIndex = -1;
 					lightDragOrigin = null;
@@ -12368,16 +11625,29 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				}
 			});
 
-			// Listen for player view rect updates from player window panning
-			viewport.addEventListener('gm-rect-updated', () => {
-				redrawAnnotations();
-			});
-
 			// Keyboard shortcuts for tools and player-view rotation
 			viewport.addEventListener('keydown', (e: KeyboardEvent) => {
 				// Skip tool shortcuts when an input/textarea is focused
 				const tag = (e.target as HTMLElement)?.tagName;
-				if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+				if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || pvDropdown.contains(e.target as Node)) return;
+
+				if (dimLightEditor?.hasDraft() || dimLightEditor?.isDragging()) {
+					if (e.key === 'Escape') dimLightEditor.cancel();
+					else if (e.key === 'Enter' && dimLightEditor.hasDraft()) dimLightEditor.finishDraft();
+					else return;
+					e.preventDefault();
+					e.stopPropagation();
+					return;
+				}
+
+				if (tokenDrag) {
+					if (e.key === 'Escape') {
+						finishTokenDrag(false);
+						e.preventDefault();
+						e.stopPropagation();
+					}
+					return;
+				}
 
 				// ── Undo / Redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z) ──
 				if ((e.ctrlKey || e.metaKey) && !e.altKey) {
@@ -12630,120 +11900,323 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				}
 				
 				if (activeTool === 'player-view') {
-					const gmRect = (plugin as any)._gmViewRect || (viewport as any)._gmViewRect;
-					if (!gmRect) return;
-					
-					if (e.key === 'q' || e.key === 'Q' || e.key === '[') {
-						// Rotate counterclockwise 90 degrees - keep center fixed
+					if (e.key === 'Escape') {
 						e.preventDefault();
-						
-						// Calculate current center
-						const oldCenterX = gmRect.x + gmRect.w / 2;
-						const oldCenterY = gmRect.y + gmRect.h / 2;
-						
-						// Update rotation (w/h stay the same, canvas rotation handles visual)
-						gmRect.rotation = ((gmRect.rotation || 0) - 90 + 360) % 360;
-						
-						// Keep center fixed, recalculate top-left (w/h unchanged)
-						gmRect.x = Math.round(oldCenterX - gmRect.w / 2);
-						gmRect.y = Math.round(oldCenterY - gmRect.h / 2);
-						
-						// Clear drag offset so it gets recalculated on next click
-						(plugin as any)._gmRectDragOffsetWorld = null;
-						
-						redrawAnnotations();
-						
-						// Broadcast rotation and position to player views
-						try {
-							if ((plugin as any)._playerMapViews) {
-                                const mapId = config.mapId || resourcePath;
-                                const centerX = gmRect.x + gmRect.w / 2;
-                                const centerY = gmRect.y + gmRect.h / 2;
-                (plugin as any)._playerMapViews.forEach((pv: any) => {
-                  if ((pv as any).mapId !== mapId) return; // Only update views for this map
-                  try {
-                    // set PV scale to project GM rect into PV viewport
-                    try {
-                      const bounds = getRotatedRectBoundingSize(gmRect);
-                      const wrap = pv?.mapContainer as HTMLElement | undefined;
-                      if (wrap && bounds.w > 0 && bounds.h > 0) {
-                        const r = wrap.getBoundingClientRect();
-                        const desiredScale = Math.max(0.001, Math.min(100, Math.min(r.width / bounds.w, r.height / bounds.h)));
-                        if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(desiredScale as number);
-                        else (pv as any).tabletopScale = desiredScale;
-                      }
-                    } catch (e) { }
-
-                    if (typeof pv.setTabletopRotation === 'function') {
-                      pv.setTabletopRotation(gmRect.rotation);
-                    }
-                    if (typeof pv.setTabletopPanFromImageCoords === 'function') {
-                      pv.setTabletopPanFromImageCoords(centerX, centerY);
-                    }
-                  } catch (e) { }
-                });
-							}
-						} catch (e) { }
-					} else if (e.key === 'e' || e.key === 'E' || e.key === ']') {
-						// Rotate clockwise 90 degrees - keep center fixed
+						setActiveTool('select');
+					} else if (['q', 'e', '[', ']'].includes(e.key.toLowerCase())) {
 						e.preventDefault();
-						
-						// Calculate current center
-						const oldCenterX = gmRect.x + gmRect.w / 2;
-						const oldCenterY = gmRect.y + gmRect.h / 2;
-						
-						// Update rotation (w/h stay the same, canvas rotation handles visual)
-						gmRect.rotation = ((gmRect.rotation || 0) + 90) % 360;
-						
-						// Keep center fixed, recalculate top-left (w/h unchanged)
-						gmRect.x = Math.round(oldCenterX - gmRect.w / 2);
-						gmRect.y = Math.round(oldCenterY - gmRect.h / 2);
-						
-						// Clear drag offset so it gets recalculated on next click
-						(plugin as any)._gmRectDragOffsetWorld = null;
-						
-						redrawAnnotations();
-						
-						// Broadcast rotation and position to player views
-						try {
-							if ((plugin as any)._playerMapViews) {
-                                const mapId = config.mapId || resourcePath;
-                                const centerX = gmRect.x + gmRect.w / 2;
-                                const centerY = gmRect.y + gmRect.h / 2;
-                (plugin as any)._playerMapViews.forEach((pv: any) => {
-                  if ((pv as any).mapId !== mapId) return; // Only update views for this map
-                  try {
-                    // Use stored targetScale instead of recalculating from rotated bounds
-                    // The scale represents image-pixels-per-screen-pixel and should remain constant across rotations
-                    try {
-                      const desiredScale = (gmRect as any).targetScale || 1.0;
-                      if (typeof pv.setTabletopScale === 'function') pv.setTabletopScale(desiredScale as number);
-                      else (pv as any).tabletopScale = desiredScale;
-                    } catch (e) { }
-
-                    if (typeof pv.setTabletopRotation === 'function') {
-                      pv.setTabletopRotation(gmRect.rotation);
-                    }
-                    if (typeof pv.setTabletopPanFromImageCoords === 'function') {
-                      pv.setTabletopPanFromImageCoords(centerX, centerY);
-                    }
-                  } catch (e) { }
-                });
-							}
-						} catch (e) { }
+						cameraControls?.rotate(['q', '['].includes(e.key.toLowerCase()) ? -90 : 90);
 					}
 				}
 			});
+
+			let dismissLightMenu: (() => void) | undefined;
+			const showMapLightContextMenu = (e: MouseEvent, lightIndex: number) => {
+				dismissLightMenu?.();
+				e.preventDefault();
+				const light = config.lightSources[lightIndex];
+				// Create light context menu
+				const menuDocument = viewport.ownerDocument;
+				const contextMenu = menuDocument.createElement('div');
+				contextMenu.addClass('dnd-map-context-menu');
+				contextMenu.style.position = 'fixed';
+				contextMenu.style.left = `${e.clientX}px`;
+				contextMenu.style.top = `${e.clientY}px`;
+
+				// Light name header
+				const header = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
+				header.textContent = light.name || 'Light Source';
+
+				// Active/Inactive toggle
+				const isActive = light.active !== false;
+				const toggleOption = contextMenu.createDiv({
+					cls: 'dnd-map-context-menu-item'
+				});
+				toggleOption.innerHTML = isActive
+					? `<span>🔆</span> Active (click to extinguish)`
+					: `<span>💡</span> Inactive (click to ignite)`;
+				toggleOption.addEventListener('click', () => {
+					toggleMapLight(light);
+					closeMenu();
+				});
+
+				// Separator
+				contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
+
+				if (light.type === 'walllight') {
+					// Wall light: show bright/dim radius editors
+					const radiusHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
+					radiusHeader.textContent = 'Light Radius (ft):';
+
+					// Bright radius
+					const brightRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+					brightRow.style.display = 'flex';
+					brightRow.style.alignItems = 'center';
+					brightRow.style.gap = '8px';
+					brightRow.style.padding = '8px';
+					brightRow.createEl('span', { text: 'Bright:' }).style.fontSize = '12px';
+					const brightInput = brightRow.createEl('input', {
+						attr: { type: 'number', min: '0', max: '120', step: '5', value: String(light.bright || 15) }
+					});
+					brightInput.style.width = '60px';
+					brightInput.style.textAlign = 'center';
+					brightInput.addEventListener('click', (e) => e.stopPropagation());
+					brightInput.addEventListener('change', () => {
+						light.bright = Math.max(0, parseInt(brightInput.value) || 0);
+						redrawAnnotations();
+						plugin.saveMapAnnotations(config, el);
+						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+					});
+
+					// Dim radius
+					const dimRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+					dimRow.style.display = 'flex';
+					dimRow.style.alignItems = 'center';
+					dimRow.style.gap = '8px';
+					dimRow.style.padding = '8px';
+					dimRow.createEl('span', { text: 'Dim:' }).style.fontSize = '12px';
+					const dimInput = dimRow.createEl('input', {
+						attr: { type: 'number', min: '0', max: '120', step: '5', value: String(light.dim || 15) }
+					});
+					dimInput.style.width = '60px';
+					dimInput.style.textAlign = 'center';
+					dimInput.addEventListener('click', (e) => e.stopPropagation());
+					dimInput.addEventListener('change', () => {
+						light.dim = Math.max(0, parseInt(dimInput.value) || 0);
+						redrawAnnotations();
+						plugin.saveMapAnnotations(config, el);
+						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+					});
+				} else {
+					// Change light type header
+					const typeHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
+					typeHeader.textContent = 'Change Type:';
+
+					// Light type options (derived from canonical catalogue)
+					const lightTypes = PLACEABLE_LIGHT_TYPES.map(type => {
+						const s = LIGHT_SOURCES[type];
+						const range = s.bright > 0 ? `${s.bright}ft` : `${s.dim}ft dim`;
+						return { type, icon: s.icon, name: `${s.name} (${range})` };
+					});
+
+					lightTypes.forEach(({ type, icon, name }) => {
+						const option = contextMenu.createDiv({
+							cls: 'dnd-map-context-menu-item' + (light.type === type ? ' active' : '')
+						});
+						option.innerHTML = `<span>${icon}</span> ${name}`;
+						option.addEventListener('click', () => {
+							saveToHistory();
+							const lightDef = LIGHT_SOURCES[type];
+							light.type = type;
+							light.bright = lightDef.bright;
+							light.dim = lightDef.dim;
+							light.name = lightDef.name;
+							light.cone = 'cone' in lightDef ? lightDef.cone : false;
+							updateFlickerAnimation();
+							redrawAnnotations();
+							plugin.saveMapAnnotations(config, el);
+							if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+							closeMenu();
+							new Notice(`Changed to ${lightDef.name}`);
+						});
+					});
+
+					// Direction control for cone lights (bullseye lantern)
+					if (light.cone) {
+						contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
+
+						const dirHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
+						dirHeader.textContent = 'Aim Direction:';
+
+						// Direction preset buttons (compass directions)
+						const dirPresets = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+						dirPresets.style.display = 'flex';
+						dirPresets.style.justifyContent = 'space-around';
+						dirPresets.style.padding = '8px 4px';
+
+						const directions = [
+							{ label: '↑', angle: -90, title: 'North' },
+							{ label: '→', angle: 0, title: 'East' },
+							{ label: '↓', angle: 90, title: 'South' },
+							{ label: '←', angle: 180, title: 'West' },
+						];
+
+						directions.forEach(({ label, angle, title }) => {
+							const btn = dirPresets.createEl('button', { text: label });
+							btn.title = title;
+							btn.style.width = '32px';
+							btn.style.height = '32px';
+							btn.style.fontSize = '16px';
+							btn.style.cursor = 'pointer';
+							btn.style.border = (light.direction || 0) === angle ? '2px solid var(--interactive-accent)' : '1px solid var(--background-modifier-border)';
+							btn.style.borderRadius = '4px';
+							btn.style.background = 'var(--background-secondary)';
+							btn.addEventListener('click', (e) => {
+								e.stopPropagation();
+								light.direction = angle;
+								redrawAnnotations();
+								plugin.saveMapAnnotations(config, el);
+								if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+								// Update button styles
+								dirPresets.querySelectorAll('button').forEach((b: HTMLButtonElement) => {
+									b.style.border = '1px solid var(--background-modifier-border)';
+								});
+								btn.style.border = '2px solid var(--interactive-accent)';
+							});
+						});
+
+						// Fine rotation slider
+						const sliderContainer = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+						sliderContainer.style.display = 'flex';
+						sliderContainer.style.alignItems = 'center';
+						sliderContainer.style.gap = '8px';
+						sliderContainer.style.padding = '8px';
+
+						const sliderLabel = sliderContainer.createEl('span', { text: '🔄' });
+						sliderLabel.style.fontSize = '14px';
+
+						const slider = sliderContainer.createEl('input');
+						slider.type = 'range';
+						slider.min = '-180';
+						slider.max = '180';
+						slider.value = String(light.direction || 0);
+						slider.style.flex = '1';
+						slider.style.cursor = 'pointer';
+
+						const angleDisplay = sliderContainer.createEl('span', { text: `${light.direction || 0}°` });
+						angleDisplay.style.minWidth = '40px';
+						angleDisplay.style.textAlign = 'right';
+						angleDisplay.style.fontSize = '12px';
+
+						slider.addEventListener('input', (e) => {
+							const angle = parseInt((e.target as HTMLInputElement).value);
+							light.direction = angle;
+							angleDisplay.textContent = `${angle}°`;
+							redrawAnnotations();
+						});
+
+						slider.addEventListener('change', () => {
+							plugin.saveMapAnnotations(config, el);
+							if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+						});
+					}
+				} // end else (non-walllight type picker)
+
+				// Custom colour picker for all light sources
+				{
+					const lightDefaultColor = getDefaultLightColor(light.type);
+					contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
+					const colorHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
+					colorHeader.textContent = 'Light Colour:';
+					const colorRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+					colorRow.style.display = 'flex';
+					colorRow.style.alignItems = 'center';
+					colorRow.style.gap = '8px';
+					colorRow.style.padding = '8px';
+					const colorPicker = colorRow.createEl('input', {
+						attr: { type: 'color', value: light.customColor || lightDefaultColor }
+					});
+					colorPicker.style.width = '60px';
+					colorPicker.style.height = '30px';
+					colorPicker.style.border = 'none';
+					colorPicker.style.cursor = 'pointer';
+					colorPicker.addEventListener('input', (e) => {
+						e.stopPropagation();
+						if (!light.customColor) saveToHistory(); // snapshot before first change
+						light.customColor = (e.target as HTMLInputElement).value;
+						redrawAnnotations();
+					});
+					colorPicker.addEventListener('change', () => {
+						plugin.saveMapAnnotations(config, el);
+						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+						new Notice(`Light colour set to ${light.customColor}`);
+					});
+					colorPicker.addEventListener('click', (e) => e.stopPropagation());
+					const resetBtn = colorRow.createEl('button', { text: 'Reset' });
+					resetBtn.style.padding = '4px 8px';
+					resetBtn.style.fontSize = '11px';
+					resetBtn.style.cursor = 'pointer';
+					resetBtn.addEventListener('click', (e) => {
+						e.stopPropagation();
+						saveToHistory();
+						delete light.customColor;
+						colorPicker.value = lightDefaultColor;
+						redrawAnnotations();
+						plugin.saveMapAnnotations(config, el);
+						if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+						new Notice('Light colour reset to default');
+					});
+				}
+
+				// Separator
+				contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
+
+				// Duplicate option
+				const duplicateOption = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
+				duplicateOption.innerHTML = `<span>📋</span> Duplicate`;
+				duplicateOption.addEventListener('click', () => {
+					duplicateElement('light', lightIndex);
+					closeMenu();
+				});
+
+				// Delete option
+				const deleteOption = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item delete' });
+				deleteOption.innerHTML = `<span>🗑️</span> Delete`;
+				deleteOption.addEventListener('click', () => {
+					saveToHistory();
+					config.lightSources.splice(lightIndex, 1);
+					updateFlickerAnimation();
+					redrawAnnotations();
+					plugin.saveMapAnnotations(config, el);
+					if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
+					closeMenu();
+					new Notice('Light removed');
+				});
+
+				const closeMenu = () => {
+					contextMenu.remove();
+					menuDocument.removeEventListener('click', onOutsideClick);
+					dismissLightMenu = undefined;
+				};
+				const onOutsideClick = (event: MouseEvent) => {
+					if (!contextMenu.contains(event.target as Node)) closeMenu();
+				};
+
+				menuDocument.body.appendChild(contextMenu);
+				const menuRect = contextMenu.getBoundingClientRect();
+				const { innerWidth, innerHeight } = menuDocument.defaultView ?? window;
+				contextMenu.style.left = `${Math.max(10, (innerWidth - menuRect.width) / 2)}px`;
+				contextMenu.style.top = `${Math.max(10, (innerHeight - menuRect.height) / 2)}px`;
+				menuDocument.addEventListener('click', onOutsideClick);
+				dismissLightMenu = closeMenu;
+			};
 
 			// Right-click for marker context menu
 			viewport.addEventListener('contextmenu', (e: MouseEvent) => {
 				// Ignore right-clicks on UI panels
 				const target = e.target as Node;
 				if (e.defaultPrevented || (target as Element)?.closest?.('.dnd-map-room-popover') ||
-					toolbarWrapper.contains(target) || playerViewBtn.contains(target) || controls.contains(target)) {
+					toolbarWrapper.contains(target) || playerViewBtn.contains(target) || pvDropdown.contains(target) || controls.contains(target)) {
 					return;
 				}
 				const mapPos = screenToMap(e.clientX, e.clientY);
+
+				if (isLightsView()) {
+					if (activeTool === 'dim-light-zone' && dimLightEditor?.contextMenu(mapPos, true)) {
+						e.preventDefault();
+						return;
+					}
+					const lightIndex = findMapLight(mapPos);
+					if (lightIndex >= 0) {
+						showMapLightContextMenu(e, lightIndex);
+						return;
+					}
+				}
+
+				if (isLightsView() && dimLightEditor?.contextMenu(mapPos, true)) {
+					e.preventDefault();
+					return;
+				}
 
 				const hitRoomAnnotation = findRoomAnnotationAtPoint(mapPos.x, mapPos.y);
 				if (hitRoomAnnotation) {
@@ -13142,8 +12615,17 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 							const lightRow = contextMenu.createDiv({ cls: 'dnd-map-context-aoe-row' });
 							lightRow.createEl('span', { cls: 'dnd-map-context-aoe-label', text: 'Light:' });
 							
-							// Check if marker has an attached light
-							const currentLight = m.light?.type || null;
+							const savedLight = storedTokenLight(m);
+							const currentLight = savedLight?.active !== false ? savedLight?.type ?? null : null;
+							const applyLight = (marker: typeof m, light: TokenLight | undefined) => {
+								saveToHistory();
+								writeTokenLight(marker, light);
+								updateFlickerAnimation();
+								redrawAnnotations();
+								plugin.saveMapAnnotations(config, el);
+								refreshVisionSelector();
+								contextMenu.remove();
+							};
 							
 							// Common light options for quick access
 							const MARKER_QUICK_TYPES: LightSourceType[] = ['candle', 'torch', 'lantern', 'light', 'daylight', 'fluorescent'];
@@ -13159,15 +12641,9 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 							});
 							offBtn.createEl('span', { text: '❌' });
 							offBtn.addEventListener('click', () => {
-								saveToHistory();
-								delete m.light;
-								updateFlickerAnimation();
-								redrawAnnotations();
-								plugin.saveMapAnnotations(config, el);
-								if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								refreshVisionSelector();
-								if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-								new Notice('Light removed from token');
+								const current = storedTokenLight(m);
+								if (current) applyLight(m, changeTokenLight(current, { active: false }));
+								else contextMenu.remove();
 							});
 							
 							lightOptions.forEach(({ type, icon, label }) => {
@@ -13177,23 +12653,33 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 								});
 								btn.createEl('span', { text: icon });
 								btn.addEventListener('click', () => {
-									saveToHistory();
 									// Attach light to marker
 									const lightDef = LIGHT_SOURCES[type];
-									m.light = {
+									applyLight(m, {
 										type: type,
 										bright: lightDef.bright,
 										dim: lightDef.dim,
 										name: lightDef.name
-									};
-									updateFlickerAnimation();
-									redrawAnnotations();
-									plugin.saveMapAnnotations(config, el);
-									if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-									refreshVisionSelector();
-									if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
+									});
 									new Notice(`${lightDef.name} attached to token`);
 								});
+							});
+
+							const customBtn = lightRow.createEl('button', {
+								cls: 'dnd-fog-action-btn' + (currentLight === 'custom' ? ' active' : ''),
+								text: customTokenLightLabel(),
+							});
+							customBtn.addEventListener('click', () => {
+								contextMenu.remove();
+								const initial = storedTokenLight(m);
+								const snapshot = JSON.stringify(initial);
+								new CustomTokenLightModal(plugin.app, { ...tokenLightSettings(initial), active: initial?.active !== false }, settings => {
+									const marker = config.markers.find((entry: typeof m) => entry.id === m.id);
+									if (!marker || JSON.stringify(storedTokenLight(marker)) !== snapshot) {
+										throw new Error('The token light changed. Reopen the token menu to edit its current settings.');
+									}
+									applyLight(marker, changeTokenLight(storedTokenLight(marker), settings));
+								}).open();
 							});
 							
 							// Light colour picker for marker-attached lights
@@ -13942,318 +13428,15 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					}
 				}
 				
-				// Check if right-clicking on a light source (only in lights view)
-				if (config.activeLayer === 'Background' && (backgroundEditView === 'all' || backgroundEditView === 'lights') && config.lightSources && config.lightSources.length > 0) {
-					const lightClickRadius = 15;
-					for (let i = config.lightSources.length - 1; i >= 0; i--) {
-						const light = config.lightSources[i];
-						let hitLight = false;
-						if (light.start && light.end && light.type === 'walllight') {
-							// Wall light: check distance to line segment
-							const lx = light.end.x - light.start.x;
-							const ly = light.end.y - light.start.y;
-							const lenSq = lx * lx + ly * ly;
-							let t = lenSq === 0 ? 0 : ((mapPos.x - light.start.x) * lx + (mapPos.y - light.start.y) * ly) / lenSq;
-							t = Math.max(0, Math.min(1, t));
-							const px = light.start.x + t * lx;
-							const py = light.start.y + t * ly;
-							const lineDist = Math.sqrt(Math.pow(px - mapPos.x, 2) + Math.pow(py - mapPos.y, 2));
-							hitLight = lineDist <= lightClickRadius;
-						} else {
-							const dist = Math.sqrt(Math.pow(light.x - mapPos.x, 2) + Math.pow(light.y - mapPos.y, 2));
-							hitLight = dist <= lightClickRadius;
-						}
-						if (hitLight) {
-							e.preventDefault();
-							
-							// Create light context menu
-							const contextMenu = document.createElement('div');
-							contextMenu.addClass('dnd-map-context-menu');
-							contextMenu.style.position = 'fixed';
-							contextMenu.style.left = `${e.clientX}px`;
-							contextMenu.style.top = `${e.clientY}px`;
-							
-							// Light name header
-							const header = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
-							header.textContent = light.name || 'Light Source';
-							
-							// Active/Inactive toggle
-							const isActive = light.active !== false;
-							const toggleOption = contextMenu.createDiv({ 
-								cls: 'dnd-map-context-menu-item'
-							});
-							toggleOption.innerHTML = isActive 
-								? `<span>🔆</span> Active (click to extinguish)`
-								: `<span>💡</span> Inactive (click to ignite)`;
-							toggleOption.addEventListener('click', () => {
-								saveToHistory();
-								light.active = !isActive;
-								updateFlickerAnimation();
-								redrawAnnotations();
-								plugin.saveMapAnnotations(config, el);
-								if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-								new Notice(light.active ? `${light.name || 'Light'} lit` : `${light.name || 'Light'} extinguished`);
-							});
-							
-							// Separator
-							contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
-							
-							if (light.type === 'walllight') {
-								// Wall light: show bright/dim radius editors
-								const radiusHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
-								radiusHeader.textContent = 'Light Radius (ft):';
-								
-								// Bright radius
-								const brightRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-								brightRow.style.display = 'flex';
-								brightRow.style.alignItems = 'center';
-								brightRow.style.gap = '8px';
-								brightRow.style.padding = '8px';
-								brightRow.createEl('span', { text: 'Bright:' }).style.fontSize = '12px';
-								const brightInput = brightRow.createEl('input', {
-									attr: { type: 'number', min: '0', max: '120', step: '5', value: String(light.bright || 15) }
-								});
-								brightInput.style.width = '60px';
-								brightInput.style.textAlign = 'center';
-								brightInput.addEventListener('click', (e) => e.stopPropagation());
-								brightInput.addEventListener('change', () => {
-									light.bright = Math.max(0, parseInt(brightInput.value) || 0);
-									redrawAnnotations();
-									plugin.saveMapAnnotations(config, el);
-									if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								});
-								
-								// Dim radius
-								const dimRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-								dimRow.style.display = 'flex';
-								dimRow.style.alignItems = 'center';
-								dimRow.style.gap = '8px';
-								dimRow.style.padding = '8px';
-								dimRow.createEl('span', { text: 'Dim:' }).style.fontSize = '12px';
-								const dimInput = dimRow.createEl('input', {
-									attr: { type: 'number', min: '0', max: '120', step: '5', value: String(light.dim || 15) }
-								});
-								dimInput.style.width = '60px';
-								dimInput.style.textAlign = 'center';
-								dimInput.addEventListener('click', (e) => e.stopPropagation());
-								dimInput.addEventListener('change', () => {
-									light.dim = Math.max(0, parseInt(dimInput.value) || 0);
-									redrawAnnotations();
-									plugin.saveMapAnnotations(config, el);
-									if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								});
-							} else {
-							// Change light type header
-							const typeHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
-							typeHeader.textContent = 'Change Type:';
-							
-							// Light type options (derived from canonical catalogue)
-							const lightTypes = PLACEABLE_LIGHT_TYPES.map(type => {
-								const s = LIGHT_SOURCES[type];
-								const range = s.bright > 0 ? `${s.bright}ft` : `${s.dim}ft dim`;
-								return { type, icon: s.icon, name: `${s.name} (${range})` };
-							});
-							
-							lightTypes.forEach(({ type, icon, name }) => {
-								const option = contextMenu.createDiv({ 
-									cls: 'dnd-map-context-menu-item' + (light.type === type ? ' active' : '')
-								});
-								option.innerHTML = `<span>${icon}</span> ${name}`;
-								option.addEventListener('click', () => {
-									saveToHistory();
-									const lightDef = LIGHT_SOURCES[type];
-									light.type = type;
-									light.bright = lightDef.bright;
-									light.dim = lightDef.dim;
-									light.name = lightDef.name;
-									light.cone = 'cone' in lightDef ? lightDef.cone : false;
-									updateFlickerAnimation();
-									redrawAnnotations();
-									plugin.saveMapAnnotations(config, el);
-									if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-									if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-									new Notice(`Changed to ${lightDef.name}`);
-								});
-							});
-							
-							// Direction control for cone lights (bullseye lantern)
-							if (light.cone) {
-								contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
-								
-								const dirHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
-								dirHeader.textContent = 'Aim Direction:';
-								
-								// Direction preset buttons (compass directions)
-								const dirPresets = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-								dirPresets.style.display = 'flex';
-								dirPresets.style.justifyContent = 'space-around';
-								dirPresets.style.padding = '8px 4px';
-								
-								const directions = [
-									{ label: '↑', angle: -90, title: 'North' },
-									{ label: '→', angle: 0, title: 'East' },
-									{ label: '↓', angle: 90, title: 'South' },
-									{ label: '←', angle: 180, title: 'West' },
-								];
-								
-								directions.forEach(({ label, angle, title }) => {
-									const btn = dirPresets.createEl('button', { text: label });
-									btn.title = title;
-									btn.style.width = '32px';
-									btn.style.height = '32px';
-									btn.style.fontSize = '16px';
-									btn.style.cursor = 'pointer';
-									btn.style.border = (light.direction || 0) === angle ? '2px solid var(--interactive-accent)' : '1px solid var(--background-modifier-border)';
-									btn.style.borderRadius = '4px';
-									btn.style.background = 'var(--background-secondary)';
-									btn.addEventListener('click', (e) => {
-										e.stopPropagation();
-										light.direction = angle;
-										redrawAnnotations();
-										plugin.saveMapAnnotations(config, el);
-										if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-										// Update button styles
-										dirPresets.querySelectorAll('button').forEach((b: HTMLButtonElement) => {
-											b.style.border = '1px solid var(--background-modifier-border)';
-										});
-										btn.style.border = '2px solid var(--interactive-accent)';
-									});
-								});
-								
-								// Fine rotation slider
-								const sliderContainer = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-								sliderContainer.style.display = 'flex';
-								sliderContainer.style.alignItems = 'center';
-								sliderContainer.style.gap = '8px';
-								sliderContainer.style.padding = '8px';
-								
-								const sliderLabel = sliderContainer.createEl('span', { text: '🔄' });
-								sliderLabel.style.fontSize = '14px';
-								
-								const slider = sliderContainer.createEl('input');
-								slider.type = 'range';
-								slider.min = '-180';
-								slider.max = '180';
-								slider.value = String(light.direction || 0);
-								slider.style.flex = '1';
-								slider.style.cursor = 'pointer';
-								
-								const angleDisplay = sliderContainer.createEl('span', { text: `${light.direction || 0}°` });
-								angleDisplay.style.minWidth = '40px';
-								angleDisplay.style.textAlign = 'right';
-								angleDisplay.style.fontSize = '12px';
-								
-								slider.addEventListener('input', (e) => {
-									const angle = parseInt((e.target as HTMLInputElement).value);
-									light.direction = angle;
-									angleDisplay.textContent = `${angle}°`;
-									redrawAnnotations();
-								});
-								
-								slider.addEventListener('change', () => {
-									plugin.saveMapAnnotations(config, el);
-									if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								});
-							}
-							} // end else (non-walllight type picker)
-							
-// Custom colour picker for all light sources
-										{
-											const lightDefaultColor = getDefaultLightColor(light.type);
-											contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
-											const colorHeader = contextMenu.createDiv({ cls: 'dnd-map-context-menu-header' });
-											colorHeader.textContent = 'Light Colour:';
-											const colorRow = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-											colorRow.style.display = 'flex';
-											colorRow.style.alignItems = 'center';
-											colorRow.style.gap = '8px';
-											colorRow.style.padding = '8px';
-											const colorPicker = colorRow.createEl('input', {
-												attr: { type: 'color', value: light.customColor || lightDefaultColor }
-											});
-											colorPicker.style.width = '60px';
-											colorPicker.style.height = '30px';
-											colorPicker.style.border = 'none';
-											colorPicker.style.cursor = 'pointer';
-											colorPicker.addEventListener('input', (e) => {
-												e.stopPropagation();
-												if (!light.customColor) saveToHistory(); // snapshot before first change
-												light.customColor = (e.target as HTMLInputElement).value;
-												redrawAnnotations();
-											});
-											colorPicker.addEventListener('change', () => {
-												plugin.saveMapAnnotations(config, el);
-												if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-												new Notice(`Light colour set to ${light.customColor}`);
-											});
-											colorPicker.addEventListener('click', (e) => e.stopPropagation());
-											const resetBtn = colorRow.createEl('button', { text: 'Reset' });
-											resetBtn.style.padding = '4px 8px';
-											resetBtn.style.fontSize = '11px';
-											resetBtn.style.cursor = 'pointer';
-											resetBtn.addEventListener('click', (e) => {
-												e.stopPropagation();
-												saveToHistory();
-												delete light.customColor;
-												colorPicker.value = lightDefaultColor;
-												redrawAnnotations();
-												plugin.saveMapAnnotations(config, el);
-												if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-												new Notice('Light colour reset to default');
-								});
-							}
-							
-							// Separator
-							contextMenu.createDiv({ cls: 'dnd-map-context-menu-separator' });
-							
-							// Duplicate option
-							const duplicateOption = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item' });
-							duplicateOption.innerHTML = `<span>📋</span> Duplicate`;
-							duplicateOption.addEventListener('click', () => {
-								duplicateElement('light', i);
-								if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-							});
-							
-							// Delete option
-							const deleteOption = contextMenu.createDiv({ cls: 'dnd-map-context-menu-item delete' });
-							deleteOption.innerHTML = `<span>🗑️</span> Delete`;
-							deleteOption.addEventListener('click', () => {
-								saveToHistory();
-								config.lightSources.splice(i, 1);
-								updateFlickerAnimation();
-								redrawAnnotations();
-								plugin.saveMapAnnotations(config, el);
-								if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-								new Notice('Light removed');
-							});
-							
-							// Add to body and remove on outside click
-							document.body.appendChild(contextMenu);
-
-							// Center on viewport after appending (so we know menu dimensions)
-							const menuRect = contextMenu.getBoundingClientRect();
-							const viewportWidth = window.innerWidth;
-							const viewportHeight = window.innerHeight;
-							const centerLeft = Math.max(10, (viewportWidth - menuRect.width) / 2);
-							const centerTop = Math.max(10, (viewportHeight - menuRect.height) / 2);
-							contextMenu.style.left = `${centerLeft}px`;
-							contextMenu.style.top = `${centerTop}px`;
-
-							const removeMenu = (event: MouseEvent) => {
-								if (!contextMenu.contains(event.target as Node)) {
-									if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-									document.removeEventListener('click', removeMenu);
-								}
-							};
-							setTimeout(() => document.addEventListener('click', removeMenu), 10);
-							
-							return;
-						}
+				// Show All retains its usual ordering, including token menus above lights.
+				if (config.activeLayer === 'Background' && backgroundEditView === 'all') {
+					const lightIndex = findMapLight(mapPos);
+					if (lightIndex >= 0) {
+						showMapLightContextMenu(e, lightIndex);
+						return;
 					}
 				}
-				
+
 				// Check if right-clicking on a wall segment (only in walls view)
 				if (config.activeLayer === 'Background' && (backgroundEditView === 'all' || backgroundEditView === 'walls') && config.walls && config.walls.length > 0) {
 					const wallClickRadius = 10;
@@ -14921,10 +14104,29 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				).open();
 			});
 
+			if (plugin.projectionManager) {
+				cameraControls = new ProjectionCameraControls(plugin.projectionManager, config.mapId || resourcePath, pvDropdown,
+					mapWrapper, playerViewBtn, screenToMap,
+					() => ({ x: img.width / (img.naturalWidth || 1), y: img.height / (img.naturalHeight || 1) }), () => {
+						pvDropdown.addClass('hidden');
+						setActiveTool('player-view');
+					}, view => _applyAutoPan(true, view));
+			}
+
 			// ── Register with MapController (external API) ──
 			const unregisterMapController = plugin.mapController.register({
 				mapId: config.mapId || resourcePath,
 				config,
+				dimLightZonesChanged: redrawAnnotations,
+				tokenLightChanged: (instanceId, light) => {
+					for (const history of [...undoStack, ...redoStack]) {
+						const marker = history.markers.find(entry => entry.id === instanceId);
+						if (marker) writeTokenLight(marker, light);
+					}
+					updateFlickerAnimation();
+					redrawAnnotations();
+					refreshVisionSelector();
+				},
 				redrawAnnotations: () => {
 					redrawAnnotations();
 					refreshEncounterLink();
@@ -14958,7 +14160,17 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					},
 				},
 			});
+			const cancelDragOnBlur = () => finishTokenDrag(false);
+			const ownerWindow = viewport.ownerDocument.defaultView;
+			ownerWindow?.addEventListener('blur', cancelDragOnBlur);
 			const releaseMap = () => {
+				dismissLightMenu?.();
+				dimLightEditor?.cancel();
+				ownerWindow?.removeEventListener('blur', cancelDragOnBlur);
+				finishTokenDrag(false, true);
+				_cancelPendingAutoPan();
+				cameraControls?.destroy();
+				cameraControls = undefined;
 				quickPlacement?.finish();
 				quickPlacement = undefined;
 				unregisterMapController();
