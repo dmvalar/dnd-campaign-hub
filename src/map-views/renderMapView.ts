@@ -10,7 +10,7 @@ import { drawTokenDragRoute } from "./drawTokenDragRoute";
 import { beginTokenDragPreview, withoutTokenDragPreview } from "../map/tokenDragPreview";
 import {
   TokenDragRoute, dragSamples, movementWallBlocks, nextTunnelDragIndex, sameMapPoint, segmentsIntersect,
-  snapTokenPoint, surfaceTokenCollisionRadius, tokenLattice, tokenSweepBlocked, traceGridDrag, tunnelSweepBlocked,
+  snapTokenPoint, surfaceTokenCollisionRadius, tokenLattice, tokenSweepBlocked, traceGridDrag, traceSurfaceGridDrag, tunnelSweepBlocked,
   type MapPoint, type TokenDragRuler,
 } from "../map/tokenDragRoute";
 import { App, MarkdownRenderChild, MarkdownRenderer, Menu, Modal, Notice, Setting, TFile, TFolder, WorkspaceLeaf, requestUrl } from "obsidian";
@@ -8179,11 +8179,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					const walls = onSurface && (drag.creatureSize !== undefined || markerMovementBlockedByWalls(marker))
 						? getMovementWallSegments() : [];
 					const radius = surfaceTokenCollisionRadius(grid, drag.creatureSize);
-					const blocked = (from: MapPoint, to: MapPoint) => tokenSweepBlocked(from, to, radius, walls);
-					if (drag.lattice) traceGridDrag(previous, target, drag.lattice, blocked, point => drag.route.visit(point));
+					if (drag.lattice) traceSurfaceGridDrag(previous, target, drag.lattice, radius, walls, point => drag.route.visit(point));
 					else {
 						for (const point of dragSamples(previous, target, step)) {
-							if (blocked(drag.route.current, point)) break;
+							if (tokenSweepBlocked(drag.route.current, point, radius, walls)) break;
 							drag.route.visit(point);
 						}
 					}

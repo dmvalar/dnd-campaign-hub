@@ -47,9 +47,9 @@ export function snapTokenPoint(point: MapPoint, lattice: TokenLattice): MapPoint
   return latticePoint(latticeCell(point, lattice), lattice);
 }
 
-/** A one-cell token can squeeze through a legal centerline in a narrow passage. */
+/** Keep the existing one-cell centerline and use half the normal width for larger tokens. */
 export function surfaceTokenCollisionRadius(grid: MovementGrid, sizeSquares = 1): number {
-  return sizeSquares > 1 ? sizeSquares * (grid.width + grid.height) / 2 * 0.45 : 0;
+  return sizeSquares > 1 ? sizeSquares * (grid.width + grid.height) / 2 / 4 : 0;
 }
 
 function* gridSteps(from: MapPoint, to: MapPoint): Generator<MapPoint> {
@@ -123,19 +123,51 @@ export function traceGridDrag(
   blocked: (from: MapPoint, to: MapPoint) => boolean,
   accept: (point: MapPoint) => void,
   cornerBlocked = blocked,
+  fitStep?: (from: MapPoint, to: MapPoint, horizontal: boolean) => readonly [MapPoint, MapPoint] | undefined,
 ) {
   let from = start;
   let cell = latticeCell(start, lattice);
   for (const next of gridSteps(cell, latticeCell(target, lattice))) {
-    const to = latticePoint(next, lattice);
-    if (blocked(from, to)) break;
-    if (next.x !== cell.x && next.y !== cell.y
+    let to = latticePoint(next, lattice);
+    const horizontal = next.x !== cell.x;
+    const vertical = next.y !== cell.y;
+    if (blocked(from, to)) {
+      const fitted = horizontal !== vertical ? fitStep?.(from, to, horizontal) : undefined;
+      if (!fitted) break;
+      const [alignment, destination] = fitted;
+      if (!sameMapPoint(from, alignment)) accept(alignment);
+      to = destination;
+    }
+    if (horizontal && vertical
       && (cornerBlocked(from, latticePoint({ x: next.x, y: cell.y }, lattice))
         || cornerBlocked(from, latticePoint({ x: cell.x, y: next.y }, lattice)))) break;
     accept(to);
     from = to;
     cell = next;
   }
+}
+
+/** Centre a squeezing token within the requested grid square if the usual snap hits a wall. */
+export function traceSurfaceGridDrag(
+  start: MapPoint, target: MapPoint, lattice: TokenLattice, radius: number,
+  walls: readonly MovementWall[], accept: (point: MapPoint) => void,
+) {
+  const blocked = (from: MapPoint, to: MapPoint) => tokenSweepBlocked(from, to, radius, walls);
+  traceGridDrag(start, target, lattice, blocked, accept, blocked, radius > 0 ? (from, to, horizontal) => {
+    const axis = horizontal ? "y" : "x";
+    // Stay strictly inside this lattice cell so drawing and rerouting keep the same cell index.
+    const halfCell = (horizontal ? lattice.height : lattice.width) / 2 - 1e-7;
+    const centre = to[axis];
+    const clamp = (value: number) => Math.max(centre - halfCell, Math.min(centre + halfCell, value));
+    const positions = new Set([clamp(from[axis]), clamp(target[axis]), centre - halfCell, centre + halfCell]);
+    for (const position of positions) {
+      if (Math.abs(position - centre) < 1e-7) continue;
+      const aligned = { ...from, [axis]: position };
+      const destination = { ...to, [axis]: position };
+      if (blocked(from, aligned) || blocked(aligned, destination)) continue;
+      return [aligned, destination];
+    }
+  } : undefined);
 }
 
 export function* dragSamples(from: MapPoint, to: MapPoint, maxStep: number): Generator<MapPoint> {

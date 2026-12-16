@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   TokenDragRoute, movementWallBlocks, nextTunnelDragIndex, surfaceTokenCollisionRadius, tokenLattice, tokenSweepBlocked,
-  traceGridDrag, tunnelSweepBlocked,
+  traceSurfaceGridDrag, tunnelSweepBlocked,
   type MapPoint, type MovementWall,
 } from "../../src/map/tokenDragRoute";
 import { beginTokenDragPreview } from "../../src/map/tokenDragPreview";
@@ -19,8 +19,7 @@ function drag(origin: MapPoint, walls: MovementWall[] = [], size = 1, radius = s
     route,
     move(target: MapPoint) {
       const blockers = walls.filter(movementWallBlocks);
-      traceGridDrag(route.current, target, lattice, (from, to) => tokenSweepBlocked(from, to, radius, blockers),
-        accepted => route.visit(accepted));
+      traceSurfaceGridDrag(route.current, target, lattice, radius, blockers, accepted => route.visit(accepted));
     },
     measure: () => route.measure(grid, 5, lattice),
   };
@@ -81,18 +80,42 @@ describe("token drag route", () => {
     expect(smallFootprint.route.current).toEqual(point(35, 35));
   });
 
-  it("uses door state and the footprint of the token when testing clearance", () => {
+  it("fits a large token in a one-square open doorway between its normal snap lines", () => {
     const door: MovementWall = { ...wall(210, 70, 140), type: "door", open: false };
     const corridor = [wall(210, 0, 70), door, wall(210, 140, 280)];
     const medium = drag(point(105, 105), corridor);
     medium.move(point(315, 105));
     expect(medium.route.current).toEqual(point(175, 105));
-    door.open = true;
-    medium.move(point(315, 105));
-    expect(medium.route.current).toEqual(point(315, 105));
     const large = drag(point(70, 140), corridor, 2);
     large.move(point(350, 140));
     expect(large.route.current).toEqual(point(140, 140));
+    door.open = true;
+    medium.move(point(315, 105));
+    expect(medium.route.current).toEqual(point(315, 105));
+    const huge = drag(point(105, 105), corridor, 3);
+    huge.move(point(385, 105));
+    expect(huge.route.current).toEqual(point(105, 105));
+    large.move(point(350, 140));
+    expect(large.route.current).toEqual(point(350, 140));
+    expect(large.route.points.find(p => p.x === 210)?.y).toBeCloseTo(105);
+    expect(large.measure().totalDist).toBe(20);
+  });
+
+  it.each([2, 3, 4])("allows a %s-square token through half-width corridors and rejects narrower corridors", size => {
+    const start = point(size * 35, size * 35 + 140);
+    const end = point(start.x + 350, start.y);
+    const passage = (width: number): MovementWall[] => [-1, 1].map(side => {
+      const y = start.y + side * width / 2;
+      return { start: point(0, y), end: point(700, y) };
+    });
+    const halfWidth = size * grid.width / 2;
+    const fitted = drag(start, passage(halfWidth), size);
+    fitted.move(end);
+    expect(fitted.route.current).toEqual(end);
+    expect(fitted.measure().totalDist).toBe(25);
+    const tight = drag(start, passage(halfWidth - 2), size);
+    tight.move(end);
+    expect(tight.route.current).toEqual(start);
   });
 
   it("preserves diagonal parity across turns, reverses tied raster segments and ignores in-square jitter", () => {
