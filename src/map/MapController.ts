@@ -20,6 +20,8 @@ import { allocateCombatantIdentity, getCombatantBorderColor } from "../combat/co
 import type { Combatant, CombatState } from "../combat/types";
 import { MapInitiativeBridge } from "./MapInitiativeBridge";
 import type { DimLightZone } from "./dimLightZones";
+import { storedTokenLight, writeTokenLight, type TokenLight, type TokenLightTarget } from "./tokenLight";
+import { withoutTokenDragPreview } from "./tokenDragPreview";
 
 /* ── Types exposed to consumers ── */
 
@@ -62,6 +64,7 @@ export interface MapHandle {
 	/** The DOM element hosting this map (used by saveMapAnnotations). */
 	el: HTMLElement;
 	dimLightZonesChanged?: () => void;
+	tokenLightChanged?: (instanceId: string, light: TokenLight | undefined) => void;
 	quickPlacement?: {
 		viewport: HTMLElement;
 		loadedRevision: number;
@@ -142,6 +145,25 @@ export class MapController {
 			if (view.getMapId() !== mapId) continue;
 			try { view.updateDimLightZones(zones); }
 			catch (error) { console.error("Could not redraw projected dim-light zones", error); }
+		}
+	}
+
+	publishTokenLight(mapId: string, instanceId: string, light: TokenLight | undefined, previous: TokenLight | undefined) {
+		for (const handle of this.placementMaps) {
+			if (handle.mapId !== mapId || !handle.el.isConnected) continue;
+			const committed = withoutTokenDragPreview(handle.config);
+			const before = JSON.stringify(previous);
+			for (const markers of new Set([handle.config.markers, committed.markers])) {
+				const token: TokenLightTarget | undefined = markers.find((entry: TokenLightTarget) => entry.id === instanceId);
+				if (token && JSON.stringify(storedTokenLight(token)) === before) writeTokenLight(token, light);
+			}
+			try { handle.tokenLightChanged?.(instanceId, light); }
+			catch (error) { console.error("Could not redraw token light", error); }
+		}
+		for (const view of this.plugin._playerMapViews ?? []) {
+			if (view.getMapId() !== mapId) continue;
+			try { view.updateTokenLight(instanceId, light); }
+			catch (error) { console.error("Could not redraw projected token light", error); }
 		}
 	}
 

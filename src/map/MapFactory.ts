@@ -11,7 +11,7 @@
 
 // ── Schema version ───────────────────────────────────────────────────
 /** Bump this whenever the annotation shape changes. */
-export const MAP_SCHEMA_VERSION = 5;
+export const MAP_SCHEMA_VERSION = 6;
 
 // ── Canonical defaults ───────────────────────────────────────────────
 /**

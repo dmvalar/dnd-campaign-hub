@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "requestId": "token-light-preview-001",
+  "campaignPath": "ttrpgs/My Campaign",
+  "dryRun": true,
+  "operations": [
+    {
+      "id": "glow",
+      "type": "set_token_light",
+      "input": {
+        "mapPath": "ttrpgs/My Campaign/Maps/Emerald Grotto.md",
+        "instanceId": "marker_replace_with_instance_id",
+        "bright": 0,
+        "dim": 10,
+        "active": true
+      }
+    }
+  ]
+}

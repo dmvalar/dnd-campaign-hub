@@ -4,6 +4,7 @@ import { BATTLEMAP_TEMPLATE_FOLDER } from "./MapCreationModal";
 import { MAP_SCHEMA_VERSION, normalizeMapAnnotations } from "./MapFactory";
 import { withoutTokenDragPreview } from "./tokenDragPreview";
 import { validateDimLightZone, type DimLightZone } from "./dimLightZones";
+import { findTokenInstance, storedTokenLight, writeTokenLight, type TokenLight } from "./tokenLight";
 
 const SAVE_DEBOUNCE_MS = 1000;
 const TEMPLATE_LINK_FIELDS = ['templateSourceId', 'templateSourceName', 'templateSyncedAt'];
@@ -214,6 +215,39 @@ export async function replaceMapDimLightZones(
 		const pending = plugin._pendingSaves.get(mapId);
 		if (pending) pending.config.dimLightZones = structuredClone(zones);
 		plugin.mapController?.publishDimLightZones(mapId, zones);
+	});
+}
+
+/** Apply an agent light edit to the latest saved token without rewriting pending map edits. */
+export async function replaceMapTokenLight(
+	plugin: DndCampaignHubPlugin, mapId: string, instanceId: string,
+	expected: TokenLight | undefined, light: TokenLight | undefined, beforeWrite?: () => void,
+): Promise<void> {
+	if (!/^[A-Za-z0-9_-]+$/.test(mapId)) throw new Error("Invalid map ID.");
+	if (await _flushMapSave(plugin, mapId)) throw new Error("The map has unsaved changes. Retry after the map saves.");
+	await mutateAnnotations(plugin, mapId, async () => {
+		const matchesExpected = (current: TokenLight | undefined) => JSON.stringify(current) === JSON.stringify(expected);
+		await plugin.app.vault.adapter.process(getMapAnnotationPath(plugin, mapId), current => {
+			const config = JSON.parse(current);
+			const token = findTokenInstance(config.markers ?? [], instanceId);
+			const pending = plugin._pendingSaves.get(mapId);
+			const pendingToken = pending && findTokenInstance(withoutTokenDragPreview(pending.config).markers, instanceId);
+			if (!matchesExpected(storedTokenLight(token)) || (pendingToken && !matchesExpected(storedTokenLight(pendingToken)))) {
+				throw new Error("The token light changed. Read its current settings and retry.");
+			}
+			writeTokenLight(token, light);
+			config.schemaVersion = Math.max(config.schemaVersion || 0, MAP_SCHEMA_VERSION);
+			beforeWrite?.();
+			return JSON.stringify(config, null, 2);
+		});
+		const pending = plugin._pendingSaves.get(mapId)?.config;
+		if (pending) {
+			for (const markers of [pending.markers, withoutTokenDragPreview(pending).markers]) {
+				const token = markers.find((marker: { id: string }) => marker.id === instanceId);
+				if (token && matchesExpected(storedTokenLight(token))) writeTokenLight(token, light);
+			}
+		}
+		plugin.mapController?.publishTokenLight(mapId, instanceId, light, expected);
 	});
 }
 

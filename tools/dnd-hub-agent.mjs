@@ -12,6 +12,7 @@ const operationTypes = [
   "create_campaign", "create_monster", "create_npc", "create_adventure", "create_scene", "create_encounter", "create_map", "create_session",
   "list_quick_add_token_widgets", "create_quick_add_token_widget", "add_quick_add_tokens", "remove_quick_add_tokens", "reorder_quick_add_tokens",
   "list_dim_light_zones", "create_dim_light_zone", "edit_dim_light_zone", "remove_dim_light_zone",
+  "list_token_lights", "set_token_light",
 ];
 const objectSchema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 const stringSchema = { type: "string", minLength: 1 };

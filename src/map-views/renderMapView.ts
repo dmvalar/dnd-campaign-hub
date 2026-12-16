@@ -1,4 +1,6 @@
 import { DimLightZoneEditor, dimLightToolName, dimLightDrawingHint } from "./DimLightZoneEditor";
+import { CustomTokenLightModal, customTokenLightLabel } from "./CustomTokenLightModal";
+import { activeTokenLight, changeTokenLight, storedTokenLight, tokenLightSettings, writeTokenLight, type TokenLight } from "../map/tokenLight";
 import { changeDimLightZones, DIM_LIGHT_OPACITY, type DimLightZone } from "../map/dimLightZones";
 import { drawDimLightZoneMask } from "./drawDimLightZones";
 import { replaceMapDimLightZones } from "../map/MapPersistence";
@@ -1107,10 +1109,11 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					else delete groupMarker[key];
 				});
 				const strongestLight = members.reduce((best: any, member: any) => {
-					if (!member.light) return best;
-					const memberRange = (member.light.bright || 0) + (member.light.dim || 0);
+					const light = activeTokenLight(member);
+					if (!light) return best;
+					const memberRange = light.bright + light.dim;
 					const bestRange = best ? (best.bright || 0) + (best.dim || 0) : 0;
-					return memberRange > bestRange ? member.light : best;
+					return memberRange > bestRange ? light : best;
 				}, null);
 				if (strongestLight) groupMarker.light = JSON.parse(JSON.stringify(strongestLight));
 				else delete groupMarker.light;
@@ -2013,6 +2016,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						};
 						delete duplicate.combatantId;
 						delete duplicate.combatEncounterPath;
+						if (original.light) duplicate.light = { ...original.light };
 						config.markers.push(duplicate);
 						plugin.mapController.notifyTokenPlaced(duplicate.id);
 						selectedElementForDuplication = { type: 'marker', index: config.markers.length - 1 };
@@ -4889,17 +4893,18 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				if (!draggedMarker) return;
 
 				// 1. Light glow
-				if (draggedMarker.light && draggedMarker.light.bright !== undefined) {
+				const draggedLight = activeTokenLight(draggedMarker);
+				if (draggedLight) {
 					const _gsAvgLight = ((config.gridSizeW || config.gridSize || 70) + (config.gridSizeH || config.gridSize || 70)) / 2;
 					const pxPerFt = _gsAvgLight && config.scale?.value ? _gsAvgLight / config.scale.value : 1;
-					const baseBrightPx = draggedMarker.light.bright * pxPerFt;
-					const baseDimPx = draggedMarker.light.dim * pxPerFt;
+					const baseBrightPx = draggedLight.bright * pxPerFt;
+					const baseDimPx = draggedLight.dim * pxPerFt;
 					const flicker = STATIC_LIGHT_MODULATION;
 					const brightR = baseBrightPx * flicker.radius;
 					const dimR = baseDimPx * flicker.radius;
 					const totalR = brightR + dimR;
 					if (totalR > 0) {
-						const mlc = hexToRgb(draggedMarker.light.customColor || getDefaultLightColor(draggedMarker.light.type));
+						const mlc = hexToRgb(draggedLight.customColor || getDefaultLightColor(draggedLight.type));
 						const mlcD = { r: Math.floor(mlc.r * 0.7), g: Math.floor(mlc.g * 0.7), b: Math.floor(mlc.b * 0.7) };
 						ctx.globalAlpha = flicker.alpha;
 						const grad = ctx.createRadialGradient(
@@ -5178,9 +5183,10 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					const pixelsPerFoot = _gsAvgLights && config.scale?.value ? _gsAvgLights / config.scale.value : 1;
 					config.markers.forEach((marker: any, mIdx: number) => {
 						if (_buildingStaticLayer && mIdx === draggingMarkerIndex) return; // drawn in overlay
-						if (marker.light && marker.light.bright !== undefined) {
-							const baseBrightPx = marker.light.bright * pixelsPerFoot;
-							const baseDimPx = marker.light.dim * pixelsPerFoot;
+						const markerLight = activeTokenLight(marker);
+						if (markerLight) {
+							const baseBrightPx = markerLight.bright * pixelsPerFoot;
+							const baseDimPx = markerLight.dim * pixelsPerFoot;
 							// Viewport cull: skip light glow entirely outside view
 							const _maxLightR = (baseBrightPx + baseDimPx) * 1.15; // flicker margin
 							if (!_inViewCircle(marker.position.x, marker.position.y, _maxLightR)) return;
@@ -5192,7 +5198,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 							const totalRadiusPx = brightRadiusPx + dimRadiusPx;
 							
 							// Resolve light colour
-							const mlc = hexToRgb(marker.light.customColor || getDefaultLightColor(marker.light.type));
+							const mlc = hexToRgb(markerLight.customColor || getDefaultLightColor(markerLight.type));
 							const mlcDim = { r: Math.floor(mlc.r * 0.7), g: Math.floor(mlc.g * 0.7), b: Math.floor(mlc.b * 0.7) };
 							
 							// Draw light glow behind marker with smooth gradient
@@ -8624,12 +8630,13 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				if (config.markers) {
 					for (const marker of config.markers as any[]) {
 						for (const lightSourceMarker of expandTokenGroupForCollapsedVision(marker)) {
-							if (lightSourceMarker.light && lightSourceMarker.light.bright !== undefined && !lightSourceMarker.tunnelState) {
+							const light = activeTokenLight(lightSourceMarker);
+							if (light && !lightSourceMarker.tunnelState) {
 								previewLights.push({
 									x: lightSourceMarker.position.x, y: lightSourceMarker.position.y,
-									bright: lightSourceMarker.light.bright, dim: lightSourceMarker.light.dim,
-									type: lightSourceMarker.light.type || '', customColor: lightSourceMarker.light.customColor,
-									name: lightSourceMarker.light.name || 'Token Light',
+									bright: light.bright, dim: light.dim,
+									type: light.type, customColor: light.customColor,
+									name: light.name || 'Token Light',
 									elevation: (lightSourceMarker.elevation?.height || 0) - (lightSourceMarker.elevation?.depth || 0),
 								});
 							}
@@ -12627,8 +12634,17 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 							const lightRow = contextMenu.createDiv({ cls: 'dnd-map-context-aoe-row' });
 							lightRow.createEl('span', { cls: 'dnd-map-context-aoe-label', text: 'Light:' });
 							
-							// Check if marker has an attached light
-							const currentLight = m.light?.type || null;
+							const savedLight = storedTokenLight(m);
+							const currentLight = savedLight?.active !== false ? savedLight?.type ?? null : null;
+							const applyLight = (marker: typeof m, light: TokenLight | undefined) => {
+								saveToHistory();
+								writeTokenLight(marker, light);
+								updateFlickerAnimation();
+								redrawAnnotations();
+								plugin.saveMapAnnotations(config, el);
+								refreshVisionSelector();
+								contextMenu.remove();
+							};
 							
 							// Common light options for quick access
 							const MARKER_QUICK_TYPES: LightSourceType[] = ['candle', 'torch', 'lantern', 'light', 'daylight', 'fluorescent'];
@@ -12644,15 +12660,9 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 							});
 							offBtn.createEl('span', { text: '❌' });
 							offBtn.addEventListener('click', () => {
-								saveToHistory();
-								delete m.light;
-								updateFlickerAnimation();
-								redrawAnnotations();
-								plugin.saveMapAnnotations(config, el);
-								if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-								refreshVisionSelector();
-								if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
-								new Notice('Light removed from token');
+								const current = storedTokenLight(m);
+								if (current) applyLight(m, changeTokenLight(current, { active: false }));
+								else contextMenu.remove();
 							});
 							
 							lightOptions.forEach(({ type, icon, label }) => {
@@ -12662,23 +12672,33 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 								});
 								btn.createEl('span', { text: icon });
 								btn.addEventListener('click', () => {
-									saveToHistory();
 									// Attach light to marker
 									const lightDef = LIGHT_SOURCES[type];
-									m.light = {
+									applyLight(m, {
 										type: type,
 										bright: lightDef.bright,
 										dim: lightDef.dim,
 										name: lightDef.name
-									};
-									updateFlickerAnimation();
-									redrawAnnotations();
-									plugin.saveMapAnnotations(config, el);
-									if ((viewport as any)._syncPlayerView) (viewport as any)._syncPlayerView();
-									refreshVisionSelector();
-									if (contextMenu.parentNode) contextMenu.parentNode.removeChild(contextMenu);
+									});
 									new Notice(`${lightDef.name} attached to token`);
 								});
+							});
+
+							const customBtn = lightRow.createEl('button', {
+								cls: 'dnd-fog-action-btn' + (currentLight === 'custom' ? ' active' : ''),
+								text: customTokenLightLabel(),
+							});
+							customBtn.addEventListener('click', () => {
+								contextMenu.remove();
+								const initial = storedTokenLight(m);
+								const snapshot = JSON.stringify(initial);
+								new CustomTokenLightModal(plugin.app, { ...tokenLightSettings(initial), active: initial?.active !== false }, settings => {
+									const marker = config.markers.find((entry: typeof m) => entry.id === m.id);
+									if (!marker || JSON.stringify(storedTokenLight(marker)) !== snapshot) {
+										throw new Error('The token light changed. Reopen the token menu to edit its current settings.');
+									}
+									applyLight(marker, changeTokenLight(storedTokenLight(marker), settings));
+								}).open();
 							});
 							
 							// Light colour picker for marker-attached lights
@@ -14117,6 +14137,15 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 				mapId: config.mapId || resourcePath,
 				config,
 				dimLightZonesChanged: redrawAnnotations,
+				tokenLightChanged: (instanceId, light) => {
+					for (const history of [...undoStack, ...redoStack]) {
+						const marker = history.markers.find(entry => entry.id === instanceId);
+						if (marker) writeTokenLight(marker, light);
+					}
+					updateFlickerAnimation();
+					redrawAnnotations();
+					refreshVisionSelector();
+				},
 				redrawAnnotations: () => {
 					redrawAnnotations();
 					refreshEncounterLink();

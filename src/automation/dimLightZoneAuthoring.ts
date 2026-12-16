@@ -1,8 +1,7 @@
-import { mapIdsInNote } from "../map/InlineMapBlock";
 import { MAX_DIM_LIGHT_VERTICES, type DimLightZoneChange } from "../map/dimLightZones";
-import { parseYamlFrontmatter } from "../utils/YamlFrontmatter";
+import { resolveLinkedMap } from "./linkedMap";
 import type { AuthoringPlanner } from "./types";
-import { assertKeys, boolean, finiteNumber, identifier, object, string, vaultPath, within } from "./validation";
+import { assertKeys, boolean, finiteNumber, identifier, object, string } from "./validation";
 
 export function dimLightZonePlanner(type: DimLightZoneChange["type"] | "list"): AuthoringPlanner {
   return async (ctx, input) => {
@@ -10,18 +9,7 @@ export function dimLightZonePlanner(type: DimLightZoneChange["type"] | "list"): 
     const editing = type === "create" || type === "edit";
     assertKeys(fields, ["mapPath", "mapId", ...(type === "edit" || type === "remove" ? ["zoneId"] : []),
       ...(editing ? ["name", "active", "points"] : [])], "dim-light zone");
-    const notePath = vaultPath(fields.mapPath, "mapPath");
-    if (!within(notePath, ctx.campaignPath) || !notePath.endsWith(".md")) {
-      throw new Error("mapPath must identify a map or scene note inside the requested campaign.");
-    }
-    const content = await ctx.readNote(notePath);
-    const ids = mapIdsInNote(content);
-    const noteId = parseYamlFrontmatter(content.replace(/^\uFEFF/, "")).frontmatter.map_id;
-    if (typeof noteId === "string" && noteId) ids.add(noteId);
-    if (!ids.size) throw new Error(`No map is linked from ${notePath}.`);
-    if (fields.mapId === undefined && ids.size > 1) throw new Error(`Multiple maps are linked from ${notePath}. Specify mapId.`);
-    const mapId = identifier(fields.mapId ?? [...ids][0], "mapId");
-    if (!ids.has(mapId)) throw new Error(`Map ${mapId} is not linked from ${notePath}.`);
+    const { notePath, mapId } = await resolveLinkedMap(ctx, fields);
     let change: DimLightZoneChange | undefined;
     let zoneId: string | undefined;
     if (editing) {

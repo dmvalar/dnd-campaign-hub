@@ -81,6 +81,12 @@ listing. Use active to toggle a zone and points to replace its polygon. Points
 are ordered image coordinates in pixels from the top-left, and the polygon
 closes automatically. Results include the resulting zones.
 
+Use list_token_lights and set_token_light for lights on existing token instances.
+Supply mapPath and, when several maps are linked, mapId. List tokens to get each
+instanceId, then use that ID to set bright (radius in feet), dim (extra range in
+feet) or active. Zero is valid. Disabling a light keeps its values. Token lights
+on the DM layer are hidden in the player view.
+
 On completed, use results.<operationId>.notePath, tokenId and mapId. Inspect warnings.
 Reusing the identical committed requestId replays its stored outcome without
 duplicating content. Corrected requests need a fresh requestId.

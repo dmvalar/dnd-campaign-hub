@@ -1,3 +1,5 @@
+import type { TokenLight } from "../map/tokenLight";
+
 /**
  * Marker types for different use cases
  */
@@ -105,6 +107,7 @@ export interface MarkerReference {
 	borderColor?: string;
 	combatantId?: string;
 	combatEncounterPath?: string;
+	light?: TokenLight;
 	darkvision?: number;
 	blindsight?: number;
 	tremorsense?: number;

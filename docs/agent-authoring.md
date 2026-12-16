@@ -102,6 +102,10 @@ In the GM map, open **Background → Lights → Dim-light zone**. Click the vert
 
 Use `list_dim_light_zones`, `create_dim_light_zone`, `edit_dim_light_zone` and `remove_dim_light_zone` on a saved map. Supply the exact map or scene note's `mapPath` within the campaign, plus `mapId` if the note links several maps. The `points` array has 3–128 ordered vertices in image pixels from the top-left. The polygon closes automatically. Use the returned `zoneId` to edit or remove a zone. An edit can change `name`, `points` and `active`. Results include the zone state at that step of the batch. [Create and toggle a zone](../examples/agent-authoring/dim-light-zone-batch.json)
 
+## Manage lights on placed tokens
+
+Use `list_token_lights` with the map or scene note's `mapPath`. Add `mapId` if that note links more than one saved map. Results identify each token by its `instanceId`. Use `set_token_light` on that ID to change one or both radii or the on/off state. `bright` is the bright radius in feet and `dim` adds to that radius. Both accept zero. Setting `active` to false keeps the radii for the next activation. The same settings are available under **Light → Custom** in the GM token menu. Lights on the GM layer stay hidden from players. [Set custom token light](../examples/agent-authoring/token-light-batch.json)
+
 ## Create a campaign
 
 1. Fetch the operation's schema. Over MCP, call `dnd_hub_describe` with `{"operation":"create_campaign"}`. [Describe request](../examples/agent-authoring/campaign-describe.json)

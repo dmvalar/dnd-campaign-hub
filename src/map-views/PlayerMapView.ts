@@ -1,4 +1,5 @@
 import { drawTokenDragRoute } from "./drawTokenDragRoute";
+import { mixProjectedTokenLight, projectedTokenLight, tokenLightRange, writeTokenLight, type TokenLight, type TokenLightTarget } from "../map/tokenLight";
 import type { TokenDragRuler } from "../map/tokenDragRoute";
 import { DIM_LIGHT_OPACITY, mixDimLightZoneDigest, type DimLightZone } from "../map/dimLightZones";
 import { drawDimLightObscurers, drawDimLightZoneMask } from "./drawDimLightZones";
@@ -459,6 +460,18 @@ export class PlayerMapView extends ItemView {
     if (this.mapConfig) this.updateMapData({ ...this.mapConfig, dimLightZones: structuredClone(zones) });
   }
 
+  updateTokenLight(instanceId: string, light: TokenLight | undefined) {
+    const config = this.mapConfig;
+    if (!config?.markers?.some((marker: TokenLightTarget) => marker.id === instanceId)) return;
+    const markers = config.markers.map((marker: TokenLightTarget) => {
+      if (marker.id !== instanceId) return marker;
+      const updated = { ...marker };
+      writeTokenLight(updated, light);
+      return updated;
+    });
+    this.updateMapData({ ...config, markers });
+  }
+
   /**
    * Swap the displayed map without destroying the window.
    * Used by the projection system for seamless map transitions: the player
@@ -633,13 +646,13 @@ export class PlayerMapView extends ItemView {
           n(member.position?.x || 0); n(member.position?.y || 0);
           n(member.tokenGroupOffset?.x || 0); n(member.tokenGroupOffset?.y || 0);
           n(member.darkvision || 0); n(member.truesight || 0);
-          n(member.light?.bright || 0); n(member.light?.dim || 0);
+          mixProjectedTokenLight(member, s);
           n(member.visibleToPlayers ? 1 : 0);
           if (member.markerId) s(member.markerId);
           if (member.layer) s(member.layer);
         }
       }
-      n(m.light?.bright || 0); n(m.light?.dim || 0);
+      mixProjectedTokenLight(m, s);
       n(m.visibleToPlayers ? 1 : 0);
       if (m.elevation) { n(m.elevation.height || 0); n(m.elevation.depth || 0); }
       if (m.tunnelState) { s(m.tunnelState.tunnelId || ''); n(m.tunnelState.pathIndex || 0); }
@@ -1859,7 +1872,8 @@ export class PlayerMapView extends ItemView {
     }
     if (cfg.markers) {
       for (const m of cfg.markers as any[]) {
-        if (m.light && FLICKER_LIGHT_TYPES_SET.has(m.light.type)) return true;
+        const light = projectedTokenLight(m);
+        if (light && FLICKER_LIGHT_TYPES_SET.has(light.type)) return true;
       }
     }
     return false;
@@ -2229,10 +2243,7 @@ export class PlayerMapView extends ItemView {
         let visibleToAny = false;
         for (const pt of visionRelevantTokens) {
           // Range check: use max of darkvision + light range
-          let visionFeet = pt.darkvision || 0;
-          if (pt.light) {
-            visionFeet = Math.max(visionFeet, (pt.light.bright || 0) + (pt.light.dim || 0));
-          }
+          const visionFeet = Math.max(pt.darkvision || 0, tokenLightRange(pt));
           const pxPerFt = config.gridSize && config.scale?.value ? config.gridSize / config.scale.value : 1;
           const visionPx = visionFeet * pxPerFt;
           if (visionPx > 0) {
@@ -2466,26 +2477,7 @@ export class PlayerMapView extends ItemView {
         
         // Helper to calculate vision range for a player
         const getVisionRange = (marker: any): number => {
-          let visionRange = 0;
-          if (marker.darkvision && marker.darkvision > 0) {
-            visionRange = Math.max(visionRange, marker.darkvision);
-          }
-          
-          // Check for light as nested object or direct properties
-          let lightBright = 0;
-          let lightDim = 0;
-          if (marker.light) {
-            lightBright = marker.light.bright || 0;
-            lightDim = marker.light.dim || 0;
-          } else if (marker.lightBright !== undefined || marker.lightDim !== undefined) {
-            lightBright = marker.lightBright || 0;
-            lightDim = marker.lightDim || 0;
-          }
-          
-          if (lightBright > 0 || lightDim > 0) {
-            const totalLightRange = lightBright + lightDim;
-            visionRange = Math.max(visionRange, totalLightRange);
-          }
+          const visionRange = Math.max(marker.darkvision || 0, tokenLightRange(marker));
           
           const visionRangePx = visionRange * pixelsPerFootForVision;
           
@@ -2713,14 +2705,7 @@ export class PlayerMapView extends ItemView {
         let visibleToAnyPlayer = false;
         for (const playerMarker of visionRelevantTokens) {
           // Get this player's max vision range in feet
-          let playerVisionFeet = 0;
-          if (playerMarker.darkvision && playerMarker.darkvision > 0) {
-            playerVisionFeet = Math.max(playerVisionFeet, playerMarker.darkvision);
-          }
-          if (playerMarker.light) {
-            const totalLight = (playerMarker.light.bright || 0) + (playerMarker.light.dim || 0);
-            playerVisionFeet = Math.max(playerVisionFeet, totalLight);
-          }
+          const playerVisionFeet = Math.max(playerMarker.darkvision || 0, tokenLightRange(playerMarker));
           
           if (playerVisionFeet <= 0) continue;
           
@@ -2819,14 +2804,7 @@ export class PlayerMapView extends ItemView {
           const pathIdx = playerMarker.tunnelState?.pathIndex || 0;
           
           // Calculate vision range
-          let visionRange = 0;
-          if (playerMarker.darkvision && playerMarker.darkvision > 0) {
-            visionRange = Math.max(visionRange, playerMarker.darkvision);
-          }
-          if (playerMarker.lightBright !== undefined) {
-            const totalLight = (playerMarker.lightBright || 0) + (playerMarker.lightDim || 0);
-            visionRange = Math.max(visionRange, totalLight);
-          }
+          const visionRange = Math.max(playerMarker.darkvision || 0, tokenLightRange(playerMarker));
           const visionRangePx = visionRange * pixelsPerFootTunnel;
           
           // Draw the visible portion of tunnel
@@ -2964,22 +2942,7 @@ export class PlayerMapView extends ItemView {
           }
 
           // Calculate vision range (darkvision + light sources)
-          let visionRange = 0;
-          if (selectedVisionToken.darkvision && selectedVisionToken.darkvision > 0) {
-            visionRange = Math.max(visionRange, selectedVisionToken.darkvision);
-          }
-          let lightBright = 0;
-          let lightDim = 0;
-          if (selectedVisionToken.light) {
-            lightBright = selectedVisionToken.light.bright || 0;
-            lightDim = selectedVisionToken.light.dim || 0;
-          } else if (selectedVisionToken.lightBright !== undefined || selectedVisionToken.lightDim !== undefined) {
-            lightBright = selectedVisionToken.lightBright || 0;
-            lightDim = selectedVisionToken.lightDim || 0;
-          }
-          if (lightBright > 0 || lightDim > 0) {
-            visionRange = Math.max(visionRange, lightBright + lightDim);
-          }
+          const visionRange = Math.max(selectedVisionToken.darkvision || 0, tokenLightRange(selectedVisionToken));
           const visionRangePx = visionRange * pixelsPerFootForVision;
 
           if (visionRangePx <= 0) {
@@ -4428,13 +4391,14 @@ export class PlayerMapView extends ItemView {
       allLights.push(...config.lightSources.filter((l: any) => l.active !== false));
     }
     if (config.markers && config.markers.length > 0) {
-      config.markers.forEach((marker: any) => {
-        if (marker.light && marker.light.bright !== undefined && !marker.tunnelState) {
+      config.markers.flatMap((marker: any) => this.expandTokenGroupForVision(marker)).forEach((marker: any) => {
+        const light = projectedTokenLight(marker);
+        if (light && !marker.tunnelState) {
           allLights.push({
             x: marker.position.x,
             y: marker.position.y,
-            bright: marker.light.bright,
-            dim: marker.light.dim
+            bright: light.bright,
+            dim: light.dim
           });
         }
       });
@@ -4504,15 +4468,13 @@ export class PlayerMapView extends ItemView {
           n(member.position?.x || 0); n(member.position?.y || 0);
           n(member.tokenGroupOffset?.x || 0); n(member.tokenGroupOffset?.y || 0);
           n(member.darkvision || 0); n(member.truesight || 0);
-          n(member.light?.bright || 0); n(member.light?.dim || 0);
-          if (member.light?.type) s(member.light.type);
+          mixProjectedTokenLight(member, s);
           n(member.visibleToPlayers ? 1 : 0);
           if (member.layer) s(member.layer);
           if (member.markerId) s(member.markerId);
         }
       }
-      n(m.light?.bright || 0); n(m.light?.dim || 0);
-      if (m.light?.type) s(m.light.type);
+      mixProjectedTokenLight(m, s);
       n(m.visibleToPlayers ? 1 : 0);
       if (m.elevation) { n(m.elevation.height || 0); n(m.elevation.depth || 0); }
       n(m.tunnelState ? 1 : 0);
@@ -4720,7 +4682,8 @@ export class PlayerMapView extends ItemView {
 
     if (markerVisionSources.length > 0) {
       markerVisionSources.forEach((marker: any) => {
-        if (marker.light && marker.light.bright !== undefined) {
+        const light = projectedTokenLight(marker);
+        if (light) {
           // Skip lights from tokens in tunnels
           if (marker.tunnelState) {
             return;
@@ -4728,11 +4691,11 @@ export class PlayerMapView extends ItemView {
           allLights.push({
             x: marker.position.x,
             y: marker.position.y,
-            bright: marker.light.bright,
-            dim: marker.light.dim,
-            type: marker.light.type || '',
-            customColor: marker.light.customColor || undefined,
-            name: marker.light.name || 'Token Light',
+            bright: light.bright,
+            dim: light.dim,
+            type: light.type,
+            customColor: light.customColor,
+            name: light.name || 'Token Light',
             attachedToMarker: marker.id,
             elevation: (marker.elevation?.height || 0) - (marker.elevation?.depth || 0)
           });
@@ -5006,12 +4969,24 @@ export class PlayerMapView extends ItemView {
             }
             
             // Draw light with smooth radial gradient (bright â†’ dim â†’ fade)
-            const featherR = totalRadiusPx * 1.06;
+            const customToken = light.attachedToMarker && light.type === 'custom';
+            const featherR = customToken ? totalRadiusPx : totalRadiusPx * 1.06;
             const lightGrad = lightCtx.createRadialGradient(
               light.x, light.y, 0,
               light.x, light.y, featherR
             );
-            if (brightRadiusPx > 0 && dimRadiusPx > 0) {
+            if (customToken) {
+              const dim = `rgba(255,255,255,${1 - DIM_LIGHT_OPACITY})`;
+              const brightBoundary = brightRadiusPx / totalRadiusPx;
+              if (brightRadiusPx > 0) {
+                lightGrad.addColorStop(0, '#fff');
+                lightGrad.addColorStop(brightBoundary, '#fff');
+              }
+              if (dimRadiusPx > 0) {
+                lightGrad.addColorStop(brightBoundary, dim);
+                lightGrad.addColorStop(1, dim);
+              }
+            } else if (brightRadiusPx > 0 && dimRadiusPx > 0) {
               const bR = brightRadiusPx / featherR;
               lightGrad.addColorStop(0, 'rgba(255, 255, 255, 1.0)');
               lightGrad.addColorStop(bR * 0.8, 'rgba(255, 255, 255, 1.0)');
@@ -5175,6 +5150,7 @@ export class PlayerMapView extends ItemView {
       const lcCtx = lightColorCanvas.getContext('2d');
       if (lcCtx) {
         allLights.forEach((light: any, li: number) => {
+          if (light.attachedToMarker && light.type === 'custom' && !light.customColor) return;
           // Resolve colour â€“ default warm yellow for normal lights, cyan for fluorescent
           const defaultHex = getDefaultLightColor(light.type);
           const colHex = light.customColor || defaultHex;

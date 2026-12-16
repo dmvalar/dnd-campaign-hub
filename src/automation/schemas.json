@@ -1285,6 +1285,36 @@
       "additionalProperties": false
     }
   },
+  "list_token_lights": {
+    "description": "Read configured lights and stable instance IDs for placed tokens on a saved map.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mapPath": {"type":"string","minLength":1,"description":"Full vault-relative path of a map or scene Markdown note in the requested campaign."},
+        "mapId": {"type":"string","minLength":1,"description":"Required when the note links several maps."},
+        "instanceId": {"type":"string","minLength":1,"description":"Optional filter for one placed token instance."}
+      },
+      "required": ["mapPath"],
+      "additionalProperties": false
+    }
+  },
+  "set_token_light": {
+    "description": "Set the light radii or on/off state for one placed token. Returns the resulting light settings.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mapPath": {"type":"string","minLength":1,"description":"Full vault-relative path of a map or scene Markdown note in the requested campaign."},
+        "mapId": {"type":"string","minLength":1,"description":"Required when the note links several maps."},
+        "instanceId": {"type":"string","minLength":1,"description":"Placed token instance ID from list_token_lights."},
+        "bright": {"type":"number","minimum":0,"maximum":10000,"description":"Bright light radius in feet."},
+        "dim": {"type":"number","minimum":0,"maximum":10000,"description":"Additional dim light range beyond the bright radius in feet."},
+        "active": {"type":"boolean","description":"Set false to turn off the light while retaining both radii."}
+      },
+      "required": ["mapPath","instanceId"],
+      "additionalProperties": false,
+      "anyOf": [{"required":["bright"]},{"required":["dim"]},{"required":["active"]}]
+    }
+  },
   "reorder_quick_add_tokens": {
     "description": "Set the order of a widget's reserve. Supply every current marker ID exactly once.",
     "inputSchema": {
