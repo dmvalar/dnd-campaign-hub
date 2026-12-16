@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0-beta.8] - 2026-12-17
+
+Prerelease from `dev` with scene token reserves, player camera controls, and battlemap movement, lighting and initiative improvements.
+
+### Added
+
+- Quick Add Token widgets for GM scene notes, with a searchable library, suggestions from linked characters and encounters, per-map placement, and agent authoring support.
+- Independent manual and follow cameras for each projected map and display. The GM frame reflects the player's viewport and rotation. Free mode supports player zoom and a whole-map view, while calibrated Battle mode supports panning at its fixed scale.
+- Live drag routes that measure accepted token movement around obstacles, support retracing and cancellation, and check swept steps and diagonal corners.
+- Editable polygonal dim-light zones that use the existing wall and fog rules. GM controls and agent operations share saved zone IDs and coordinates.
+- Per-instance custom token lights with independent bright and additional dim ranges, persistent on/off state, and agent operations for reading and updating the settings.
+
+### Changed
+
+- Player initiative lists and turn highlights follow the layer of the linked map token. Manual hiding remains an independent control, and the GM tracker shows each reason.
+- Large, Huge and Gargantuan tokens can squeeze through passages half their normal width. Tokens can adjust within the requested grid cell to fit a narrow doorway.
+
+### Fixed
+
+- Give light markers and dim-light zone handles priority over overlapping tokens while editing lights.
+- Exclude disabled token lights and lights on the DM layer from player visibility, and preserve explicitly enabled initiative overlays across map reloads.
+
 ## [0.15.0-beta.7] - 2026-11-29
 
 Beta / unstable release from `dev`, fixing image projection from token-note popouts. Physical monitor and Obsidian desktop acceptance testing remains pending.
