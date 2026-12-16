@@ -21,7 +21,7 @@ import type { EnvAssetInstance } from '../envasset/EnvAssetTypes';
 import { HexcrawlTracker } from '../hexcrawl';
 import { getTunnelWidth, getTunnelPortalRadius, drawTunnelPortal } from './tunnelUtils';
 import { WallSpatialIndex } from '../utils/WallSpatialIndex';
-import type { CombatState, Combatant } from "../combat/types";
+import type { Combatant } from "../combat/types";
 import type { ProjectionMode } from "../projection/ProjectionManager";
 import { fitProjectionMap, projectionCameraFrame, type ProjectionCameraFrame } from "./projectionCameraGeometry";
 
@@ -134,6 +134,7 @@ export class PlayerMapView extends ItemView {
   private cameraListeners = new Set<() => void>();
   private mapContainer: HTMLDivElement | null = null;
   private initiativeOverlayEl: HTMLDivElement | null = null;
+  private initiativeSubscriptions: (() => void)[] = [];
   private prevInitiativeState: Map<string, { hp: number; maxHP: number; tempHP: number; ac: number; statuses: string }> = new Map();
   private prevInitiativeActiveId: string | null = null;
   private initiativeFocusReturnTimer: ReturnType<typeof setTimeout> | null = null;
@@ -750,12 +751,6 @@ export class PlayerMapView extends ItemView {
     return h;
   }
 
-  private getVisibleInitiativeCombatants(state: CombatState): Combatant[] {
-    return state.combatants.filter((c) =>
-      c && !c.hidden && (c.enabled ?? true) && !this.plugin.combatTracker.isDefeatedHostile(c)
-    );
-  }
-
   private hpColor(pct: number): string {
     const r = pct > 0.5 ? Math.round(92 + (224 - 92) * (1 - (pct - 0.5) * 2)) : Math.round(224 + (201 - 224) * (1 - pct * 2));
     const g = pct > 0.5 ? Math.round(184 + (160 - 184) * (1 - (pct - 0.5) * 2)) : Math.round(160 * pct * 2 + 48 * (1 - pct * 2));
@@ -878,9 +873,9 @@ export class PlayerMapView extends ItemView {
     const container = this.containerEl.children[1] as HTMLElement | undefined;
     if (!container || !container.isConnected) return;
 
-    const state = this.mapConfig?.combatState as CombatState | null | undefined;
-    const showOverlay = this.mapConfig?.showInitiativeInPlayerView === true && !!state;
-    if (!showOverlay) {
+    const tracker = this.plugin.combatTracker;
+    const state = this.mapConfig?.showInitiativeInPlayerView === true ? tracker.getState() : null;
+    if (!state) {
       if (this.initiativeOverlayEl) {
         this.initiativeOverlayEl.remove();
         this.initiativeOverlayEl = null;
@@ -892,7 +887,7 @@ export class PlayerMapView extends ItemView {
       return;
     }
 
-    const visibleCombatants = this.getVisibleInitiativeCombatants(state);
+    const visibleCombatants = state.combatants.filter(c => c && tracker.isVisibleToPlayers(c));
     if (visibleCombatants.length === 0) {
       if (this.initiativeOverlayEl) {
         this.initiativeOverlayEl.remove();
@@ -900,6 +895,8 @@ export class PlayerMapView extends ItemView {
       }
       this.clearInitiativeFocusReturnTimer();
       this.cancelInitiativeScrollAnimation();
+      this.prevInitiativeState.clear();
+      this.prevInitiativeActiveId = null;
       return;
     }
 
@@ -926,7 +923,8 @@ export class PlayerMapView extends ItemView {
 
     const list = overlay.createDiv({ cls: 'dnd-player-initiative-list' });
     list.scrollTop = previousScrollTop;
-    const activeId = state.started ? state.combatants[state.turnIndex]?.id : null;
+    const turnId = state.started ? state.combatants[state.turnIndex]?.id : null;
+    const activeId = visibleCombatants.some(combatant => combatant.id === turnId) ? turnId : null;
     const activeChanged = activeId !== this.prevInitiativeActiveId;
     const previousState = new Map(this.prevInitiativeState);
     const changedCombatant = visibleCombatants.find((combatant) => {
@@ -1350,6 +1348,10 @@ export class PlayerMapView extends ItemView {
   }
 
   async onOpen() {
+    this.initiativeSubscriptions = [
+      this.plugin.combatTracker.onChange(() => this.renderInitiativeOverlay()),
+      this.plugin.combatTracker.onMapVisibilityChange(() => this.renderInitiativeOverlay()),
+    ];
     const container = this.containerEl.children[1] as HTMLElement;
     container.empty();
     container.addClass('dnd-player-map-container');
@@ -4286,6 +4288,7 @@ export class PlayerMapView extends ItemView {
   }
 
   async onClose() {
+    for (const unsubscribe of this.initiativeSubscriptions.splice(0)) unsubscribe();
     this.stopCameraAnimation();
     // Cancel flicker animation loop (use correct window context for popout windows)
     if (this._pvFlickerFrameId !== null) {

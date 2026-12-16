@@ -1,7 +1,6 @@
 import { ItemView, WorkspaceLeaf } from "obsidian";
 import type DndCampaignHubPlugin from "../main";
 import { COMBAT_PLAYER_VIEW_TYPE } from "../constants";
-import type { CombatState } from "./types";
 
 /**
  * Player-facing combat view — designed for fullscreen projection.
@@ -12,6 +11,7 @@ import type { CombatState } from "./types";
 export class CombatPlayerView extends ItemView {
   plugin: DndCampaignHubPlugin;
   private unsubscribe: (() => void) | null = null;
+  private unsubscribeMapVisibility: (() => void) | null = null;
   private scrollAnimationId: number | null = null;
   /** Track previous HP so we can detect changes and animate. */
   private prevHP: Map<string, { hp: number; maxHP: number; tempHP: number }> = new Map();
@@ -33,6 +33,7 @@ export class CombatPlayerView extends ItemView {
 
   async onOpen() {
     this.unsubscribe = this.plugin.combatTracker.onChange(() => this.render());
+    this.unsubscribeMapVisibility = this.plugin.combatTracker.onMapVisibilityChange(() => this.render());
     this.render();
   }
 
@@ -41,6 +42,8 @@ export class CombatPlayerView extends ItemView {
       this.unsubscribe();
       this.unsubscribe = null;
     }
+    this.unsubscribeMapVisibility?.();
+    this.unsubscribeMapVisibility = null;
     return Promise.resolve();
   }
 
@@ -57,7 +60,8 @@ export class CombatPlayerView extends ItemView {
     container.empty();
     container.addClass("dnd-ct-player-view");
 
-    const state = this.plugin.combatTracker.getState();
+    const tracker = this.plugin.combatTracker;
+    const state = tracker.getState();
 
     if (!state) {
       const msg = container.createDiv({ cls: "dnd-ct-pv-waiting" });
@@ -67,9 +71,12 @@ export class CombatPlayerView extends ItemView {
     }
 
     // Count visible combatants to compute dynamic sizing
-    const visibleCount = state.combatants.filter(
-      (c) => c && !c.hidden && (c.enabled ?? true) && !this.plugin.combatTracker.isDefeatedHostile(c),
-    ).length;
+    const visible = state.combatants.filter(c => c && tracker.isVisibleToPlayers(c));
+    const visibleIds = new Set(visible.map(c => c.id));
+    for (const id of this.prevHP.keys()) {
+      if (!visibleIds.has(id)) this.prevHP.delete(id);
+    }
+    const visibleCount = visible.length;
     // Budget: header ~3.2em, each row ~2.8em, row gaps ~0.3em, padding ~2.5em
     const overhead = 3.2 + 2.5;
     const rowBudget = visibleCount * 2.8 + Math.max(0, visibleCount - 1) * 0.3;
@@ -89,11 +96,9 @@ export class CombatPlayerView extends ItemView {
     // Combatant list (exclude hidden & disabled)
     const list = container.createDiv({ cls: "dnd-ct-pv-list" });
 
-    for (let i = 0; i < state.combatants.length; i++) {
-      const c = state.combatants[i];
-      if (!c || c.hidden || !(c.enabled ?? true) || this.plugin.combatTracker.isDefeatedHostile(c)) continue;
-
-      const isActive = state.started && i === state.turnIndex;
+    const active = state.started ? state.combatants[state.turnIndex] : undefined;
+    for (const c of visible) {
+      const isActive = c.id === active?.id;
       const isDead = c.dead ?? (c.currentHP <= 0);
       const isAlly = c.player || c.friendly;
 

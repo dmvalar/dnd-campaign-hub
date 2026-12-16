@@ -333,7 +333,7 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			// Load active layer (defaults to Player)
 			config.activeLayer = savedData.activeLayer || 'Player';
 			config.linkedEncounter = savedData.linkedEncounter || '';
-			config.showInitiativeInPlayerView = savedData.showInitiativeInPlayerView === true && !!config.linkedEncounter;
+			config.showInitiativeInPlayerView = savedData.showInitiativeInPlayerView === true;
 			config.initiativeOverlaySize = ['compact', 'medium', 'large', 'huge', 'fullscreen'].includes(savedData.initiativeOverlaySize)
 				? savedData.initiativeOverlaySize
 				: 'medium';
@@ -3635,7 +3635,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			name: config.name, isVideo: config.isVideo, type: config.type,
 			showInitiativeInPlayerView: config.showInitiativeInPlayerView === true,
 			initiativeOverlaySize: config.initiativeOverlaySize || 'medium',
-			combatState: config.showInitiativeInPlayerView === true ? plugin.combatTracker.getState() : null
 		});
 
 		/** Launch a projection in the given mode, picking a screen first if needed. */
@@ -4086,7 +4085,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 					type: config.type,
 					showInitiativeInPlayerView: config.showInitiativeInPlayerView === true,
 					initiativeOverlaySize: config.initiativeOverlaySize || 'medium',
-					combatState: config.showInitiativeInPlayerView === true ? plugin.combatTracker.getState() : null,
 					dragRuler: dragRuler,
 					measureRuler: measureRuler,
 					targetDistRuler: targetDistRuler,
@@ -4154,21 +4152,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 			const ownerWin = viewport.ownerDocument?.defaultView ?? window;
 			ownerWin.requestAnimationFrame(() => _syncPlayerViewImmediate());
 		};
-
-		const initiativeOverlayUnsub = plugin.combatTracker.onChange(() => {
-			if (config.showInitiativeInPlayerView === true) {
-				_syncPlayerViewImmediate({ forceFullUpdate: true });
-			}
-		});
-		const initiativeOverlayObserver = new MutationObserver(() => {
-			if (!viewport.isConnected) {
-				initiativeOverlayUnsub();
-				initiativeOverlayObserver.disconnect();
-			}
-		});
-		if (viewport.parentElement) {
-			initiativeOverlayObserver.observe(viewport.parentElement, { childList: true });
-		}
 
 		// ── Projection status indicator ──────────────────────────────────
 		// Shows a pulsing green badge on the GM viewport when projection(s)
@@ -4256,7 +4239,6 @@ export async function renderMapView(plugin: DndCampaignHubPlugin, source: string
 						type: config.type,
 						showInitiativeInPlayerView: config.showInitiativeInPlayerView === true,
 						initiativeOverlaySize: config.initiativeOverlaySize || 'medium',
-						combatState: config.showInitiativeInPlayerView === true ? plugin.combatTracker.getState() : null
 					},
 					imageResourcePath: resourcePath
 				}

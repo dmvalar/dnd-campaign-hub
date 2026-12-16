@@ -45,6 +45,9 @@ interface ImportTokensResult {
 type PlacePosition = (sizeSquares: number) => MarkerReference["position"];
 type TokenSource = Pick<Combatant, "name" | "tokenId" | "notePath"> & { player?: boolean; friendly?: boolean };
 type MapMarker = MarkerReference & { tokenGroup?: { members?: MarkerReference[] } };
+type TokenLayerMarker = Pick<MapMarker, "id" | "layer" | "tokenGroup">;
+type TokenLayerSnapshot = Set<string> | "loading" | "unavailable";
+export type MapTokenVisibility = "visible" | "dm" | "loading" | "unavailable";
 
 /**
  * Live map registered by renderMapView.
@@ -80,6 +83,8 @@ export class MapController {
 	private mapRevisions = new Map<string, number>();
 	private rendererRevisions = new WeakMap<object, number>();
 	private mapListeners = new Set<(mapId: string) => void>();
+	private tokenLayerSnapshots = new Map<string, TokenLayerSnapshot>();
+	private tokenLayerListeners = new Set<(mapId: string) => void>();
 	private cancelPlacement?: () => void;
 	private placementRequest = 0;
 	private initiativeBridge: MapInitiativeBridge;
@@ -111,6 +116,10 @@ export class MapController {
 				this.rendererRevisions.set(handle.config, handle.quickPlacement.loadedRevision);
 			}
 		}
+		if (handle.mapId && Array.isArray(handle.config.markers)
+			&& (!handle.quickPlacement || handle.quickPlacement.loadedRevision === this.getMapRevision(handle.mapId))) {
+			this.updateTokenLayers(handle.mapId, handle.config.markers);
+		}
 		return () => {
 			if (this.handle === handle) this.handle = null;
 			this.placementMaps.delete(handle);
@@ -126,12 +135,66 @@ export class MapController {
 		const revision = this.getMapRevision(mapId) + 1;
 		this.mapRevisions.set(mapId, revision);
 		this.rendererRevisions.set(config, revision);
+		if ("markers" in config && Array.isArray(config.markers)) this.updateTokenLayers(mapId, config.markers);
 		for (const listener of this.mapListeners) listener(mapId);
 	}
 
 	onMapChange(listener: (mapId: string) => void): () => void {
 		this.mapListeners.add(listener);
 		return () => this.mapListeners.delete(listener);
+	}
+
+	onTokenVisibilityChange(listener: (mapId: string) => void): () => void {
+		this.tokenLayerListeners.add(listener);
+		return () => this.tokenLayerListeners.delete(listener);
+	}
+
+	getTokenVisibility(mapId: string, instanceId: string): MapTokenVisibility {
+		const snapshot = this.tokenLayerSnapshots.get(mapId);
+		if (snapshot instanceof Set) return snapshot.has(instanceId) ? "dm" : "visible";
+		if (snapshot) return snapshot;
+		if (!/^[A-Za-z0-9_-]+$/.test(mapId)) return "unavailable";
+		this.tokenLayerSnapshots.set(mapId, "loading");
+		void this.loadTokenLayers(mapId);
+		return "loading";
+	}
+
+	private async loadTokenLayers(mapId: string): Promise<void> {
+		try {
+			const map = await this.plugin.loadMapAnnotations(mapId);
+			// An open renderer may have published fresher layers during this read.
+			if (this.tokenLayerSnapshots.get(mapId) !== "loading") return;
+			if (Array.isArray(map.markers)) {
+				this.updateTokenLayers(mapId, map.markers);
+				return;
+			}
+		} catch (error) {
+			console.error("[MapController] Could not read token layers", error);
+		}
+		if (this.tokenLayerSnapshots.get(mapId) !== "loading") return;
+		this.tokenLayerSnapshots.set(mapId, "unavailable");
+		this.emitTokenVisibility(mapId);
+	}
+
+	private updateTokenLayers(mapId: string, markers: readonly TokenLayerMarker[]): void {
+		const hidden = new Set<string>();
+		for (const marker of markers) {
+			if (marker.layer === "DM") hidden.add(marker.id);
+			for (const member of marker.tokenGroup?.members ?? []) {
+				if ((marker.layer || member.layer) === "DM") hidden.add(member.id);
+			}
+		}
+		const previous = this.tokenLayerSnapshots.get(mapId);
+		if (previous instanceof Set && previous.size === hidden.size && [...hidden].every(id => previous.has(id))) return;
+		this.tokenLayerSnapshots.set(mapId, hidden);
+		this.emitTokenVisibility(mapId);
+	}
+
+	private emitTokenVisibility(mapId: string): void {
+		for (const listener of this.tokenLayerListeners) {
+			try { listener(mapId); }
+			catch (error) { console.error("[MapController] Token visibility listener failed", error); }
+		}
 	}
 
 	publishDimLightZones(mapId: string, zones: readonly DimLightZone[]) {

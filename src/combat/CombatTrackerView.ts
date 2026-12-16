@@ -46,6 +46,7 @@ function scoreCombatLauncherEntry(entry: CombatLauncherEntry, query: string): nu
 export class CombatTrackerView extends ItemView {
   plugin: DndCampaignHubPlugin;
   private unsubscribe: (() => void) | null = null;
+  private unsubscribeMapVisibility: (() => void) | null = null;
   private _projectionUnsub: (() => void) | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: DndCampaignHubPlugin) {
@@ -65,6 +66,7 @@ export class CombatTrackerView extends ItemView {
 
   async onOpen() {
     this.unsubscribe = this.plugin.combatTracker.onChange(() => this.render());
+    this.unsubscribeMapVisibility = this.plugin.combatTracker.onMapVisibilityChange(() => this.render());
     this._projectionUnsub = this.plugin.projectionManager?.onChange(() => this.render()) ?? null;
     await this.render();
   }
@@ -78,6 +80,8 @@ export class CombatTrackerView extends ItemView {
       this._projectionUnsub();
       this._projectionUnsub = null;
     }
+    this.unsubscribeMapVisibility?.();
+    this.unsubscribeMapVisibility = null;
     return Promise.resolve();
   }
 
@@ -418,12 +422,13 @@ export class CombatTrackerView extends ItemView {
     const isEnabled = c.enabled ?? true;
     const isDead = c.dead ?? false;
     const isDown = c.currentHP <= 0;
+    const mapVisibility = tracker.getCombatantMapVisibility(c);
 
     const rowClasses = ["dnd-ct-row"];
     if (isActive) rowClasses.push("dnd-ct-row-active");
     if (isDead) rowClasses.push("dnd-ct-row-dead");
     else if (isDown) rowClasses.push("dnd-ct-row-dead");
-    if (c.hidden) rowClasses.push("dnd-ct-row-hidden");
+    if (c.hidden || mapVisibility !== "visible") rowClasses.push("dnd-ct-row-hidden");
     if (!isEnabled) rowClasses.push("dnd-ct-row-disabled");
 
     const row = list.createDiv({ cls: rowClasses.join(" ") });
@@ -478,7 +483,12 @@ export class CombatTrackerView extends ItemView {
 
     // Hidden-from-players indicator
     if (c.hidden) {
-      nameCell.createEl("span", { text: "👁", cls: "dnd-ct-marker dnd-ct-marker-hidden", attr: { title: "Hidden from players" } });
+      nameCell.createEl("span", { text: "Manual", cls: "dnd-ct-marker dnd-ct-marker-hidden", attr: { title: "Manually hidden from players" } });
+    }
+    if (mapVisibility !== "visible") {
+      const title = mapVisibility === "dm" ? "Hidden by the linked token’s DM layer"
+        : mapVisibility === "loading" ? "Checking the linked token’s layer" : "Linked map unavailable";
+      nameCell.createEl("span", { text: "Map", cls: "dnd-ct-marker dnd-ct-marker-hidden", attr: { title } });
     }
 
     // Name (clickable → statblock below)
